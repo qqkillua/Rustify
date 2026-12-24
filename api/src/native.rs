@@ -184,10 +184,6 @@ pub async fn collection_set(session: &Session, set: &str) -> Vec<String> {
     }
 }
 
-pub async fn collection_checked(session: &Session, set: &str) -> anyhow::Result<Vec<String>> {
-    Ok(collection_items(session, set).await?.into_iter().map(|(uri, _)| uri).collect())
-}
-
 fn scan_uris(bytes: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(bytes);
     let mut out = Vec::new();

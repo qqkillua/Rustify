@@ -1,5 +1,6 @@
 mod artist;
 mod auth;
+mod cards;
 mod collection;
 mod config;
 mod extras;
@@ -14,6 +15,7 @@ mod pages;
 mod plan;
 mod player;
 mod routes;
+mod saved;
 mod vault;
 mod search;
 mod web;

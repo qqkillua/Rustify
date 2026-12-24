@@ -44,7 +44,9 @@ pub struct AppState {
     index: PlaylistIndex,
     tiles: RwLock<Option<(Instant, Vec<crate::search::Tile>)>>,
     releases: RwLock<Option<(Instant, Vec<home::Release>)>>,
-    liked_ids: RwLock<Option<(Instant, std::collections::HashSet<String>)>>,
+    saved: crate::saved::Saved,
+    artists: crate::cards::Cards,
+    queue: RwLock<Option<crate::extras::KeptQueue>>,
     searches: RwLock<std::collections::HashMap<String, (Instant, crate::search::SearchResults)>>,
     me_turn: tokio::sync::Mutex<()>,
     library_turn: tokio::sync::Mutex<()>,
@@ -84,6 +86,10 @@ type Shared = State<Arc<AppState>>;
 impl AppState {
     pub fn new(config: Config, auth: Arc<Auth>) -> Arc<Self> {
         let web = WebApi::new(auth.clone());
+        Self::with(config, auth, web)
+    }
+
+    fn with(config: Config, auth: Arc<Auth>, web: WebApi) -> Arc<Self> {
         let local = Arc::new(crate::local::Library::load());
         let engine = Engine::new(&config, auth.clone(), web.clone(), local.clone());
         Arc::new(Self {
@@ -100,7 +106,9 @@ impl AppState {
             index: PlaylistIndex::default(),
             tiles: RwLock::new(None),
             releases: RwLock::new(None),
-            liked_ids: RwLock::new(None),
+            saved: Default::default(),
+            artists: Default::default(),
+            queue: RwLock::new(None),
             searches: RwLock::new(Default::default()),
             me_turn: tokio::sync::Mutex::new(()),
             library_turn: tokio::sync::Mutex::new(()),
@@ -175,37 +183,60 @@ impl AppState {
             None if uri.starts_with("spotify:local:") => Err(anyhow::anyhow!("local files are saved through the library session")),
             None => collection::set_library_item(&self.web, uri, saved).await,
         };
-        let Err(web_err) = web else { return Ok(()) };
+        let Err(web_err) = web else {
+            self.saved.changed(uri, saved).await;
+            return Ok(());
+        };
         let Some(session) = self.engine.session().await else { return Err(web_err) };
         crate::native::collection_write(&session, uri, saved)
             .await
             .inspect_err(|e| tracing::warn!("save {uri} via web: {web_err:#}; native: {e:#}"))?;
+        self.saved.changed(uri, saved).await;
         self.forget_page("collection:liked").await;
-        *self.liked_ids.write().await = None;
         Ok(())
     }
 
-    async fn liked_natively(&self, id: &str) -> bool {
-        if let Some((at, ids)) = self.liked_ids.read().await.as_ref()
-            && at.elapsed() < Duration::from_secs(60) {
-                return ids.contains(id);
-            }
-        let Some(session) = self.engine.session().await else { return false };
-        let Ok(all) = crate::native::collection_checked(&session, "collection").await else { return false };
-        let ids: std::collections::HashSet<String> = all
-            .into_iter()
-            .filter_map(|u| if u.starts_with("spotify:local:") { Some(u) } else { u.strip_prefix("spotify:track:").map(str::to_owned) })
-            .collect();
-        let found = ids.contains(id);
-        *self.liked_ids.write().await = Some((Instant::now(), ids));
-        found
+    /// Whether `uri` is saved, as the library session knows it. This costs no
+    /// quota. `None` when the session has no answer.
+    async fn saved_natively(&self, uri: &str) -> Option<bool> {
+        let load = |list: &'static str| async move {
+            let session = self.engine.session().await.ok_or_else(|| anyhow::anyhow!("library session not ready"))?;
+            let items = tokio::time::timeout(Duration::from_secs(10), crate::native::collection_items_tried(&session, list, 1)).await??;
+            Ok(items.into_iter().map(|(uri, _)| uri).collect())
+        };
+        self.saved.has(uri, load).await
     }
 
     async fn in_library(&self, uri: &str) -> bool {
+        if let Some(saved) = self.saved_natively(uri).await {
+            return saved;
+        }
         match collection::in_library(&self.web, uri).await {
             Ok(saved) => saved,
             Err(_) => self.library.read().await.as_ref().is_some_and(|(_, items)| items.iter().any(|c| c.uri == uri)),
         }
+    }
+
+    /// Something else plays next: the queue asked for before is no longer true.
+    async fn queue_changed(&self) {
+        *self.queue.write().await = None;
+    }
+
+    /// What plays next. Spotify is asked now and then: songs of an answer that
+    /// have been played are dropped from it here.
+    async fn next_up(&self) -> anyhow::Result<crate::extras::Queue> {
+        let state = self.engine.current().await;
+        let now = state.track.as_ref().map(|t| t.uri.clone()).unwrap_or_default();
+        let source = (self.engine.followed().await, state.context, state.shuffle, state.repeat);
+        if let Some(kept) = self.queue.write().await.as_mut().filter(|kept| kept.source == source)
+            && let Some(queue) = kept.moved_on(&now) {
+                return Ok(queue);
+            }
+        let mut kept = crate::extras::KeptQueue::new(source, crate::extras::queue(&self.web).await?);
+        // An answer can lag a song behind right after a change.
+        let queue = kept.moved_on(&now).unwrap_or_else(|| kept.queue.clone());
+        *self.queue.write().await = Some(kept);
+        Ok(queue)
     }
 
     async fn refresh_index_if_stale(&self) {
@@ -526,7 +557,7 @@ async fn local_saved(State(st): Shared, Json(b): Json<LocalSavedBody>) -> ApiRes
         st.library_stale().await;
         return Ok(Json(SavedState { liked, playlists: Vec::new() }));
     }
-    Ok(Json(SavedState { liked: st.liked_natively(&b.uri).await, playlists: Vec::new() }))
+    Ok(Json(SavedState { liked: st.saved_natively(&b.uri).await.unwrap_or(false), playlists: Vec::new() }))
 }
 
 async fn local_stream(State(st): Shared, Path(token): Path<String>, headers: axum::http::HeaderMap) -> axum::response::Response {
@@ -754,7 +785,9 @@ async fn auth_logout(State(st): Shared) -> Json<Value> {
     crate::pages::clear().await;
     st.searches.write().await.clear();
     *st.releases.write().await = None;
-    *st.liked_ids.write().await = None;
+    st.saved.clear().await;
+    st.artists.clear().await;
+    st.queue_changed().await;
     collection::forget_tracks().await;
     st.index.forget().await;
     for name in ["me", "home", "library"] {
@@ -869,15 +902,23 @@ async fn build_library(st: &Arc<AppState>) -> anyhow::Result<Vec<Card>> {
 }
 
 async fn artist(State(st): Shared, Id(id): Id) -> ApiResult<ArtistInfo> {
-    let artist_path = format!("/artists/{id}");
     let artist_uri = format!("spotify:artist:{id}");
-    let (artist, following) = tokio::join!(
-        st.web.get::<Value>(&artist_path),
-        st.in_library(&artist_uri),
-    );
-    let artist = artist?;
-    Ok(Json(ArtistInfo {
-        id: s(&artist, "id"),
+    let (artist, following) = tokio::join!(artist_card(&st, &id), st.in_library(&artist_uri));
+    Ok(Json(ArtistInfo { following, ..artist? }))
+}
+
+/// The artist of a song. One seen lately is not asked for again.
+async fn artist_card(st: &AppState, id: &str) -> anyhow::Result<ArtistInfo> {
+    let seen = st.artists.get(id).await;
+    if let Some((artist, true)) = seen {
+        return Ok(artist);
+    }
+    let artist = match st.web.get::<Value>(&format!("/artists/{id}")).await {
+        Ok(artist) => artist,
+        Err(e) => return seen.map(|(artist, _)| artist).ok_or(e),
+    };
+    let artist = ArtistInfo {
+        id: id.to_owned(),
         uri: s(&artist, "uri"),
         name: s(&artist, "name"),
         image: image(&artist, 300),
@@ -887,8 +928,10 @@ async fn artist(State(st): Shared, Id(id): Id) -> ApiResult<ArtistInfo> {
             .and_then(Value::as_array)
             .map(|g| g.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
             .unwrap_or_default(),
-        following,
-    }))
+        following: false,
+    };
+    st.artists.put(artist.clone()).await;
+    Ok(artist)
 }
 
 #[derive(Deserialize)]
@@ -1040,9 +1083,9 @@ async fn liked_songs(st: &AppState, me: &Me, session: Option<&librespot::core::s
 }
 
 async fn saved(State(st): Shared, Id(id): Id) -> ApiResult<SavedState> {
-    let liked = match collection::is_liked(&st.web, &id).await {
-        Ok(liked) => liked,
-        Err(_) => st.liked_natively(&id).await,
+    let liked = match st.saved_natively(&format!("spotify:track:{id}")).await {
+        Some(liked) => liked,
+        None => collection::is_liked(&st.web, &id).await.unwrap_or(false),
     };
     Ok(Json(SavedState { liked, playlists: st.index.containing(&id).await }))
 }
@@ -1240,7 +1283,7 @@ async fn queue(State(st): Shared) -> ApiResult<crate::extras::Queue> {
     if let Some(queue) = planned_queue(&st).await {
         return Ok(Json(queue));
     }
-    let live = crate::extras::queue(&st.web).await;
+    let live = st.next_up().await;
     if let Ok(queue) = &live
         && queue.now.is_some() {
             return Ok(Json(live?));
@@ -1338,6 +1381,7 @@ async fn transfer(State(st): Shared, Json(b): Json<TransferBody>) -> ApiResult<V
         st.engine.hand_over().await;
     }
     st.engine.set_remote((b.id != own).then(|| b.id.clone())).await;
+    st.queue_changed().await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1463,6 +1507,7 @@ async fn player_queue(State(st): Shared, Json(b): Json<QueueBody>) -> ApiResult<
         st.web.post(&format!("/me/player/queue?uri={uri}{device}"), None).await?;
         st.engine.note_queued(std::slice::from_ref(uri)).await;
     }
+    st.queue_changed().await;
     Ok(Json(json!({ "queued": count })))
 }
 
@@ -1499,7 +1544,9 @@ async fn player_play(State(st): Shared, body: Option<Json<PlayBody>>) -> ApiResu
     if !(context_ok && tracks_ok && offset_ok) {
         return Err(anyhow::anyhow!("invalid playback request").into());
     }
-    play_or_expand(&st, context, uris, offset, radio).await?;
+    let played = play_or_expand(&st, context, uris, offset, radio).await;
+    st.queue_changed().await;
+    played?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1545,10 +1592,13 @@ async fn player_audio(State(st): Shared, Json(b): Json<crate::player::AudioSetti
 
 async fn player_toggle(State(st): Shared) -> ApiResult<Value> {
     match st.engine.take_staged_for_toggle().await {
-        Some((context, uri)) => match context {
-            Some(context) => play_or_expand(&st, Some(context), Vec::new(), Some(uri), false).await?,
-            None => st.engine.play(None, vec![uri], None, false).await?,
-        },
+        Some((context, uri)) => {
+            st.queue_changed().await;
+            match context {
+                Some(context) => play_or_expand(&st, Some(context), Vec::new(), Some(uri), false).await?,
+                None => st.engine.play(None, vec![uri], None, false).await?,
+            }
+        }
         None => st.engine.toggle().await?,
     }
     Ok(Json(json!({ "ok": true })))
@@ -1602,6 +1652,7 @@ struct ShuffleBody {
 
 async fn player_shuffle(State(st): Shared, Json(b): Json<ShuffleBody>) -> ApiResult<Value> {
     st.engine.shuffle(b.state).await?;
+    st.queue_changed().await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1612,6 +1663,7 @@ struct RepeatBody {
 
 async fn player_repeat(State(st): Shared, Json(b): Json<RepeatBody>) -> ApiResult<Value> {
     st.engine.repeat(&b.state).await?;
+    st.queue_changed().await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1644,7 +1696,65 @@ async fn events(State(st): Shared, ws: WebSocketUpgrade) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{plugin_path_ok, public_https};
+    use super::*;
+
+    /// A Spotify that notes what it is asked: song `n` of twenty by three
+    /// artists plays, the others follow.
+    async fn spotify() -> (Arc<AppState>, Arc<std::sync::Mutex<Vec<String>>>, Arc<std::sync::atomic::AtomicUsize>) {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let playing = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (notes, at) = (asked.clone(), playing.clone());
+        let answer = move |uri: axum::http::Uri| async move {
+            let path = uri.path().to_owned();
+            notes.lock().unwrap().push(path.clone());
+            let song = |n: usize| json!({ "id": format!("song{n}"), "uri": format!("spotify:track:song{n}"), "name": n.to_string(), "type": "track", "artists": [], "duration_ms": 1000 });
+            let n = at.load(Ordering::SeqCst);
+            Json(match path.strip_prefix("/artists/") {
+                Some(id) => json!({ "id": id, "uri": format!("spotify:artist:{id}"), "name": id, "followers": { "total": 7 } }),
+                None if path == "/me/player/queue" => json!({ "currently_playing": song(n), "queue": (n + 1..=n + 20).map(song).collect::<Vec<_>>() }),
+                None => json!([false]),
+            })
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, Router::new().fallback(answer)).await });
+        let config: Config = serde_json::from_value(json!({
+            "api": { "host": "127.0.0.1", "port": 1 },
+            "spotify": { "client_id": "test", "redirect_uri": "", "scopes": [] },
+            "player": { "device_name": "Rustify", "initial_volume": 70 },
+        }))
+        .unwrap();
+        let auth = Arc::new(Auth::for_test(&["token"]));
+        (AppState::with(config, auth.clone(), WebApi::at(auth, &base)), asked, playing)
+    }
+
+    #[tokio::test]
+    async fn an_hour_of_songs_asks_little() {
+        let (st, asked, playing) = spotify().await;
+        st.artists.clear().await;
+        st.saved.has("spotify:track:x", async |_| Ok(vec!["spotify:track:song3".into()])).await;
+        st.saved.has("spotify:artist:x", async |_| Ok(vec!["spotify:artist:countedB".into()])).await;
+        for n in 0..17 {
+            playing.store(n, Ordering::SeqCst);
+            st.engine.now_plays(&format!("spotify:track:song{n}")).await;
+            let by = ["countedA", "countedB", "countedC"][n % 3];
+            let Json(card) = artist(State(st.clone()), Id(by.into())).await.ok().unwrap();
+            assert_eq!((card.name.as_str(), card.followers, card.following), (by, Some(7), by == "countedB"));
+            let Json(song) = saved(State(st.clone()), Id(format!("song{n}"))).await.ok().unwrap();
+            assert_eq!(song.liked, n == 3);
+            let Json(up) = queue(State(st.clone())).await.ok().unwrap();
+            assert_eq!(up.now.unwrap().uri, format!("spotify:track:song{n}"));
+            assert_eq!(up.next[0].uri, format!("spotify:track:song{}", n + 1));
+        }
+        let mut all = asked.lock().unwrap().clone();
+        all.sort();
+        assert_eq!(all, ["/artists/countedA", "/artists/countedB", "/artists/countedC", "/me/player/queue", "/me/player/queue"]);
+        asked.lock().unwrap().clear();
+        // Shuffled, the songs left of the last answer are not what comes next.
+        st.queue_changed().await;
+        assert!(queue(State(st.clone())).await.is_ok());
+        assert_eq!(asked.lock().unwrap().as_slice(), ["/me/player/queue"]);
+    }
 
     #[test]
     fn public_audio_addresses() {

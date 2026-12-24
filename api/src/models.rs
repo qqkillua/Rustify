@@ -49,7 +49,7 @@ pub struct Me {
     pub followers: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ArtistInfo {
     pub id: String,
     pub uri: String,

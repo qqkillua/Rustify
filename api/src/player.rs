@@ -58,7 +58,7 @@ pub const LOCAL_PLAYER: &str = "@local";
 
 /// How often another device is asked what it plays. Its position is reckoned
 /// in between: every question spends the Web API quota.
-const FOLLOWING: Duration = Duration::from_secs(15);
+const FOLLOWING: Duration = Duration::from_secs(30);
 /// How long a song of a plan may take to start. Until then Spotify's player
 /// still speaks of the song before it.
 const STARTING: Duration = Duration::from_secs(10);
@@ -881,6 +881,12 @@ impl Engine {
         if let Ok(mut modes) = self.modes.lock() {
             *modes = None;
         }
+    }
+
+    #[cfg(test)]
+    pub async fn now_plays(&self, uri: &str) {
+        let track = NowPlaying { uri: uri.into(), ..now_playing(&json!({})) };
+        self.update(|s| s.track = Some(track)).await;
     }
 
     async fn update(&self, f: impl FnOnce(&mut PlayerState)) {
@@ -1923,7 +1929,8 @@ mod tests {
         let after = |state: PlayerState, seconds| reckoned(&state, Duration::from_secs(seconds)).map(|state| state.position_ms);
         assert_eq!(after(state(10_000, true), 5), Some(15_000));
         assert_eq!(after(state(10_000, false), 5), Some(10_000));
-        assert_eq!(after(state(10_000, true), 15), None);
+        assert_eq!(after(state(10_000, true), 29), Some(39_000));
+        assert_eq!(after(state(10_000, true), 30), None);
         assert_eq!(after(state(96_000, true), 5), None, "its next song plays by now");
     }
 

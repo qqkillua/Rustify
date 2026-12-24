@@ -5,11 +5,52 @@ use librespot::core::session::Session;
 use reqwest::Method;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Queue {
     pub now: Option<TrackRow>,
     pub next: Vec<TrackRow>,
+}
+
+/// The device, list, shuffle and repeat a queue was asked for under.
+pub type Source = (Option<String>, Option<String>, bool, String);
+
+/// The queue as Spotify last told it. It moves on with the songs, so that not
+/// every one of them has to ask again.
+pub struct KeptQueue {
+    pub source: Source,
+    pub queue: Queue,
+    asked: Instant,
+}
+
+impl KeptQueue {
+    /// A song queued on another device shows after this long at most.
+    const FOR: Duration = Duration::from_secs(20 * 60);
+    /// While the song stays, a panel opened again gets a new answer.
+    const SAME_SONG: Duration = Duration::from_secs(60);
+    /// With fewer songs left there may be more to tell.
+    const FEW: usize = 5;
+    /// A song further on was picked rather than reached.
+    const NEAR: usize = 3;
+
+    pub fn new(source: Source, queue: Queue) -> Self {
+        Self { source, queue, asked: Instant::now() }
+    }
+
+    /// The queue once `now` plays, or `None` when Spotify has to be asked.
+    pub fn moved_on(&mut self, now: &str) -> Option<Queue> {
+        let age = self.asked.elapsed();
+        if self.queue.now.as_ref()?.uri == now {
+            return (age < Self::SAME_SONG).then(|| self.queue.clone());
+        }
+        let at = self.queue.next.iter().take(Self::NEAR).position(|t| t.uri == now)?;
+        if age >= Self::FOR || self.queue.next.len() - at - 1 < Self::FEW {
+            return None;
+        }
+        self.queue.now = self.queue.next.drain(..=at).next_back();
+        Some(self.queue.clone())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -402,4 +443,29 @@ pub async fn recent(api: &WebApi) -> anyhow::Result<Vec<TrackRow>> {
         .filter(|t| seen.insert(s(t, "id")))
         .filter_map(|t| track_row(t, "", String::new()))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_queue_moves_on_with_the_songs() {
+        let row = |n: usize| crate::collection::local_row(&format!("spotify:local:::{n}:1")).unwrap();
+        let uri = |n: usize| row(n).uri;
+        let queue = Queue { now: Some(row(0)), next: (1..=10).map(row).collect() };
+        let mut kept = KeptQueue::new(Default::default(), queue);
+        assert_eq!(kept.moved_on(&uri(0)).unwrap().next.len(), 10);
+        let next = kept.moved_on(&uri(1)).unwrap();
+        assert_eq!((next.now.unwrap().uri, next.next.len(), next.next[0].uri.clone()), (uri(1), 9, uri(2)));
+        let skipped = kept.moved_on(&uri(3)).unwrap();
+        assert_eq!((skipped.now.unwrap().uri, skipped.next[0].uri.clone()), (uri(3), uri(4)));
+        assert!(kept.moved_on(&uri(9)).is_none(), "picked, not reached");
+        assert!(kept.moved_on(&uri(0)).is_none(), "back to a song that is gone from it");
+        assert!(kept.moved_on(&uri(4)).is_some());
+        assert!(kept.moved_on(&uri(5)).is_some());
+        assert!(kept.moved_on(&uri(6)).is_none(), "few are left");
+        kept.asked = Instant::now().checked_sub(KeptQueue::SAME_SONG).unwrap();
+        assert!(kept.moved_on(&uri(5)).is_none(), "a panel opened again asks");
+    }
 }

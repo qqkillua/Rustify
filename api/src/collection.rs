@@ -24,11 +24,12 @@ pub struct TrackRow {
     pub explicit: bool,
     pub added: String,
     pub added_by: String,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_file: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Collection {
     pub id: String,
     pub uri: String,
@@ -55,6 +56,9 @@ pub struct Collection {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub more: Vec<crate::models::Card>,
     pub partial: bool,
+    /// Shown as it was last seen, while Spotify is asked what changed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -339,12 +343,74 @@ pub async fn liked(api: &WebApi, me: &Me) -> anyhow::Result<Collection> {
     })
 }
 
-pub async fn liked_native(session: &librespot::core::session::Session, me: &Me) -> anyhow::Result<Collection> {
+/// The rows of songs by uri, `None` for one that could not be looked up now.
+/// Songs Spotify no longer has are named in the second list.
+/// With `patient`, songs a bulk request leaves out are asked for singly.
+async fn rows_of(session: &librespot::core::session::Session, uris: &[String], patient: bool) -> (Vec<Option<(TrackRow, u64)>>, HashSet<String>) {
     use futures::stream::{self, StreamExt};
 
+    let mut cache = track_cache().lock().await.clone();
+    let local = |uri: &str| local_row(uri).map(|row| (row, crate::local::parse_uri(uri).map(|l| l.seconds as u64 * 1000).unwrap_or(0)));
+    let mut missing: Vec<String> = Vec::new();
+    let mut asked = HashSet::new();
+    for uri in uris {
+        if !uri.starts_with("spotify:local:") && !cache.contains_key(uri) && asked.insert(uri) {
+            missing.push(uri.clone());
+        }
+    }
+    let mut gone = HashSet::new();
+    let mut found = TrackCache::new();
+    if !missing.is_empty() {
+        let started = std::time::Instant::now();
+        for (uri, track) in crate::native::songs(session, &missing).await {
+            match track {
+                Some(track) => {
+                    if let Some(row) = song_row(&uri, &track) {
+                        found.insert(uri, row);
+                    }
+                }
+                None => {
+                    gone.insert(uri);
+                }
+            }
+        }
+        missing.retain(|uri| !found.contains_key(uri) && !gone.contains(uri));
+        tracing::info!("looked up {} songs at once in {} ms, {} gone, {} missing", found.len(), started.elapsed().as_millis(), gone.len(), missing.len());
+        // Whatever is left is asked for one by one.
+        for (round, width) in [(0u64, 8usize), (2, 4), (4, 2), (6, 1)] {
+            if !patient || missing.is_empty() || started.elapsed() > std::time::Duration::from_secs(18) {
+                break;
+            }
+            if round > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(round)).await;
+            }
+            let tried: Vec<(String, Option<(TrackRow, u64)>)> =
+                stream::iter(missing).map(|uri| async move { let row = liked_row(session, &uri).await; (uri, row) }).buffered(width).collect().await;
+            missing = Vec::new();
+            for (uri, row) in tried {
+                match row {
+                    Some(row) => {
+                        found.insert(uri, row);
+                    }
+                    None => missing.push(uri),
+                }
+            }
+        }
+        if !found.is_empty() {
+            cache.extend(found.clone());
+            store_tracks(found).await;
+        }
+    }
+    let rows = uris.iter().map(|uri| if uri.starts_with("spotify:local:") { local(uri) } else { cache.get(uri).cloned() }).collect();
+    (rows, gone)
+}
+
+/// Liked Songs through the library session. It costs no Web API quota, and
+/// only songs not seen before are looked up.
+pub async fn liked_native(session: &librespot::core::session::Session, me: &Me, patient: bool) -> anyhow::Result<Collection> {
     static LOADING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _turn = LOADING.lock().await;
-    let items: Vec<(String, i64)> = crate::native::collection_items(session, "collection")
+    let mut items: Vec<(String, i64)> = crate::native::collection_items_tried(session, "collection", if patient { 5 } else { 1 })
         .await?
         .into_iter()
         .filter(|(u, _)| u.starts_with("spotify:track:") || u.starts_with("spotify:local:"))
@@ -353,35 +419,17 @@ pub async fn liked_native(session: &librespot::core::session::Session, me: &Me) 
         anyhow::bail!("liked songs are unavailable right now");
     }
     let uris: Vec<String> = items.iter().map(|(u, _)| u.clone()).collect();
-    let mut cache = track_cache().lock().await.clone();
-    let local = |uri: &str| local_row(uri).map(|row| (row, crate::local::parse_uri(uri).map(|l| l.seconds as u64 * 1000).unwrap_or(0)));
-    let mut rows: Vec<Option<(TrackRow, u64)>> = uris.iter().map(|u| if u.starts_with("spotify:local:") { local(u) } else { cache.get(u).cloned() }).collect();
-    let started = std::time::Instant::now();
-    for (round, width) in [(0u64, 8usize), (2, 4), (4, 2), (6, 1)] {
-        let missing: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.is_none()).map(|(i, _)| i).collect();
-        if missing.is_empty() || started.elapsed() > std::time::Duration::from_secs(18) {
-            break;
-        }
-        if round > 0 {
-            tokio::time::sleep(std::time::Duration::from_secs(round)).await;
-        }
-        let targets: Vec<String> = missing.iter().map(|i| uris[*i].clone()).collect();
-        let retried: Vec<Option<(TrackRow, u64)>> =
-            stream::iter(targets).map(|uri| async move { liked_row(session, &uri).await }).buffered(width).collect().await;
-        for (i, row) in missing.into_iter().zip(retried) {
-            if let Some(found) = &row {
-                cache.insert(uris[i].clone(), found.clone());
-            }
-            rows[i] = row;
-        }
-    }
+    let (mut rows, gone) = rows_of(session, &uris, patient).await;
+    let mut kept = uris.iter().map(|uri| !gone.contains(uri));
+    rows.retain(|_| kept.next().unwrap_or(true));
+    items.retain(|(uri, _)| !gone.contains(uri));
+    let uris: Vec<String> = items.iter().map(|(u, _)| u.clone()).collect();
     let partial = rows.iter().any(Option::is_none);
-    if partial {
+    if partial && patient {
         let session = session.clone();
         let pending: Vec<String> = rows.iter().zip(&uris).filter(|(r, _)| r.is_none()).map(|(_, u)| u.clone()).collect();
         tokio::spawn(finish_liked(session, pending));
     }
-    store_tracks(cache).await;
     for (row, (_, added)) in rows.iter_mut().zip(&items) {
         if let Some((track, _)) = row {
             track.added = relative_date(&iso_from_ms(added * 1000));
@@ -480,7 +528,12 @@ async fn liked_row(session: &librespot::core::session::Session, uri: &str) -> Op
     use librespot::metadata::{Metadata, Track};
     let parsed = SpotifyUri::from_uri(uri).ok()?;
     let track = Track::get(session, &parsed).await.ok()?;
-    let id = parsed.to_id().ok()?;
+    song_row(uri, &track)
+}
+
+fn song_row(uri: &str, track: &librespot::metadata::Track) -> Option<(TrackRow, u64)> {
+    let id = uri.strip_prefix("spotify:track:")?.to_owned();
+    let covers = if track.album.covers.is_empty() { &track.album.cover_group } else { &track.album.covers };
     let ms = track.duration.max(0) as u64;
     Some((
         TrackRow {
@@ -490,7 +543,7 @@ async fn liked_row(session: &librespot::core::session::Session, uri: &str) -> Op
             name: track.name.clone(),
             artists: track.artists.iter().map(|a| ArtistRef { id: a.id.to_id().unwrap_or_default(), name: a.name.clone() }).collect(),
             album: track.album.name.clone(),
-            image: cover_url(&track.album.covers, 64),
+            image: cover_url(covers, 64),
             duration: format_duration(ms),
             explicit: track.is_explicit,
             added: String::new(),
@@ -568,6 +621,7 @@ pub async fn album(api: &WebApi, id: &str) -> anyhow::Result<Collection> {
         footer,
         more: Vec::new(),
         partial: !complete,
+        stale: false,
     })
 }
 
@@ -828,54 +882,36 @@ pub async fn playlist_native(
     me: &Me,
     id: &str,
 ) -> anyhow::Result<Collection> {
-    use futures::StreamExt;
     use librespot::core::{SpotifyUri, spotify_id::SpotifyId};
-    use librespot::metadata::{Metadata, Playlist, Track};
+    use librespot::metadata::{Metadata, Playlist};
 
     let playlist_id = SpotifyId::from_base62(id).map_err(|e| anyhow::anyhow!("{e}"))?;
     let uri = SpotifyUri::Playlist { user: None, id: playlist_id };
     let list = Playlist::get(session, &uri).await.map_err(|e| anyhow::anyhow!("{e}"))?;
     let attrs = &list.attributes;
 
-    let entries: Vec<(SpotifyUri, i64, String)> = list
+    let entries: Vec<(String, i64, String)> = list
         .contents
         .items
         .iter()
         .filter(|i| matches!(i.id, SpotifyUri::Track { .. } | SpotifyUri::Local { .. }))
-        .map(|i| (i.id.clone(), i.attributes.timestamp.as_timestamp_ms(), i.attributes.added_by.clone()))
+        .filter_map(|i| Some((i.id.to_uri().ok()?, i.attributes.timestamp.as_timestamp_ms(), i.attributes.added_by.clone())))
         .collect();
+    let uris: Vec<String> = entries.iter().map(|(uri, ..)| uri.clone()).collect();
+    let (rows, gone) = rows_of(session, &uris, true).await;
+    let partial = rows.iter().zip(&uris).any(|(row, uri)| row.is_none() && !gone.contains(uri));
 
-    let tracks: Vec<TrackRow> = futures::stream::iter(entries)
-        .map(|(track_uri, added_ms, added_by)| async move {
-            if matches!(track_uri, SpotifyUri::Local { .. }) {
-                return local_row(&track_uri.to_uri().ok()?);
-            }
-            let track = Track::get(session, &track_uri).await.ok()?;
-            let id = track_uri.to_id().ok()?;
-            let covers = if track.album.covers.is_empty() { &track.album.cover_group } else { &track.album.covers };
+    let tracks: Vec<TrackRow> = rows
+        .into_iter()
+        .zip(entries)
+        .filter_map(|(row, (_, added_ms, added_by))| {
             Some(TrackRow {
-                uri: format!("spotify:track:{id}"),
-                album_id: track.album.id.to_id().unwrap_or_default(),
-                id,
-                name: track.name.clone(),
-                artists: track
-                    .artists
-                    .iter()
-                    .map(|a| ArtistRef { id: a.id.to_id().unwrap_or_default(), name: a.name.clone() })
-                    .collect(),
-                album: track.album.name.clone(),
-                image: cover_url(covers, 64),
-                duration: format_duration(track.duration.max(0) as u64),
-                explicit: track.is_explicit,
                 added: if added_ms > 0 { relative_date(&iso_from_ms(added_ms)) } else { String::new() },
                 added_by: if added_by == me.id { me.display_name.clone() } else { added_by },
-                local_file: false,
+                ..row?.0
             })
         })
-        .buffered(8)
-        .filter_map(|row| async move { row })
-        .collect()
-        .await;
+        .collect();
 
     let image = ["large", "default", "small"]
         .iter()
@@ -934,6 +970,7 @@ pub async fn playlist_native(
         show_added_by: false,
         show_art: true,
         tracks,
+        partial,
         ..Default::default()
     })
 }
@@ -941,6 +978,15 @@ pub async fn playlist_native(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Songs once read are kept on disk for the next start.
+    #[test]
+    fn kept_songs_can_be_read_again() {
+        let row = TrackRow { local_file: false, ..local_row("spotify:local:::Song:1").unwrap() };
+        let raw = serde_json::to_vec(&TrackCache::from([("a".to_owned(), (row, 5))])).unwrap();
+        let again: TrackCache = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(again["a"].0.name, "Song");
+    }
 
     /// The library session names local files as the Web API does, so that a
     /// playlist read either way finds the same files.

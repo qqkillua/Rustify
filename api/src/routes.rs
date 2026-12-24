@@ -11,7 +11,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, State, WebSocketUpgrade, ws::Message},
+    extract::{Path, Query, State, WebSocketUpgrade, ws::Message},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -39,6 +39,8 @@ pub struct AppState {
     home: RwLock<Option<(Instant, Home)>>,
     library: RwLock<Option<(Instant, Vec<Card>)>>,
     collections: RwLock<std::collections::HashMap<String, (Instant, Collection)>>,
+    /// One load at a time for each list: the others wait for its answer.
+    loading: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     index: PlaylistIndex,
     tiles: RwLock<Option<(Instant, Vec<crate::search::Tile>)>>,
     releases: RwLock<Option<(Instant, Vec<home::Release>)>>,
@@ -94,6 +96,7 @@ impl AppState {
             home: RwLock::new(disk_load("home")),
             library: RwLock::new(disk_load("library")),
             collections: RwLock::new(Default::default()),
+            loading: std::sync::Mutex::new(Default::default()),
             index: PlaylistIndex::default(),
             tiles: RwLock::new(None),
             releases: RwLock::new(None),
@@ -105,6 +108,12 @@ impl AppState {
             indexed_at: RwLock::new(None),
             local,
         })
+    }
+
+    /// A list was changed here: what was seen of it is no longer true.
+    async fn forget_page(&self, key: &str) {
+        self.collections.write().await.remove(key);
+        crate::pages::forget(key).await;
     }
 
     async fn library_stale(&self) {
@@ -171,7 +180,7 @@ impl AppState {
         crate::native::collection_write(&session, uri, saved)
             .await
             .inspect_err(|e| tracing::warn!("save {uri} via web: {web_err:#}; native: {e:#}"))?;
-        self.collections.write().await.remove("collection:liked");
+        self.forget_page("collection:liked").await;
         *self.liked_ids.write().await = None;
         Ok(())
     }
@@ -513,7 +522,7 @@ async fn local_saved(State(st): Shared, Json(b): Json<LocalSavedBody>) -> ApiRes
     }
     if let Some(liked) = b.liked {
         st.save(&b.uri, liked).await?;
-        st.collections.write().await.remove("collection:liked");
+        st.forget_page("collection:liked").await;
         st.library_stale().await;
         return Ok(Json(SavedState { liked, playlists: Vec::new() }));
     }
@@ -625,7 +634,7 @@ async fn mixed(st: &AppState, context: &str, offset: Option<&str>) -> Option<Pla
             let session = st.engine.session().await?;
             let uris = async {
                 match key.strip_prefix("playlist:") {
-                    Some(id) => crate::native::playlist_uris(&session, id).await,
+                    Some(id) => crate::native::playlist_contents(&session, id).await.map(|contents| contents.uris),
                     None => crate::native::collection_items(&session, "collection").await.map(|items| items.into_iter().map(|(uri, _)| uri).collect()),
                 }
             };
@@ -678,7 +687,7 @@ async fn playlist_local(State(st): Shared, Id(id): Id, Json(b): Json<PlaylistLoc
     }
     let session = st.engine.session_or_wait(Duration::from_secs(20)).await.ok_or_else(|| anyhow::anyhow!("Spotify isn't connected yet"))?;
     crate::native::playlist_change(&session, &id, &b.uri, b.add).await?;
-    st.collections.write().await.remove(&format!("playlist:{id}"));
+    st.forget_page(&format!("playlist:{id}")).await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -707,7 +716,7 @@ async fn plugin_playlist_add(State(st): Shared, Json(b): Json<PluginPlaylistBody
     let uri = crate::local::local_uri(&artist, &album, &title, b.duration_ms.min(86_400_000));
     let session = st.engine.session_or_wait(Duration::from_secs(20)).await.ok_or_else(|| anyhow::anyhow!("Spotify isn't connected yet"))?;
     crate::native::playlist_change(&session, &b.playlist, &uri, true).await?;
-    st.collections.write().await.remove(&format!("playlist:{}", b.playlist));
+    st.forget_page(&format!("playlist:{}", b.playlist)).await;
     Ok(Json(json!({ "ok": true, "uri": uri })))
 }
 
@@ -742,6 +751,7 @@ async fn auth_logout(State(st): Shared) -> Json<Value> {
     *st.home.write().await = None;
     *st.library.write().await = None;
     st.collections.write().await.clear();
+    crate::pages::clear().await;
     st.searches.write().await.clear();
     *st.releases.write().await = None;
     *st.liked_ids.write().await = None;
@@ -881,14 +891,43 @@ async fn artist(State(st): Shared, Id(id): Id) -> ApiResult<ArtistInfo> {
     }))
 }
 
-async fn collection_page(State(st): Shared, Path((kind, id)): Path<(String, String)>) -> ApiResult<Collection> {
+#[derive(Deserialize)]
+struct PageQuery {
+    /// Waits for what Spotify says now, rather than for what was seen last.
+    #[serde(default)]
+    fresh: bool,
+}
+
+/// How long a loaded list counts as current.
+const PAGE_TTL: Duration = Duration::from_secs(120);
+
+fn page_key(kind: &str, id: &str) -> Option<String> {
+    (crate::ids::is_id(id) && matches!(kind, "playlist" | "album" | "collection")).then(|| format!("{kind}:{id}"))
+}
+
+/// The list as it was last seen, marked when Spotify is to be asked again.
+async fn seen_collection(st: &AppState, kind: &str, id: &str) -> Option<Collection> {
+    let key = page_key(kind, id)?;
+    if let Some((at, page)) = st.collections.read().await.get(&key) {
+        return Some(Collection { stale: at.elapsed() >= PAGE_TTL, ..page.clone() });
+    }
+    let me = st.me().await.ok()?;
+    let kept = crate::pages::read(&key, &me.id).await?;
+    Some(Collection { stale: true, ..kept.page })
+}
+
+async fn collection_page(State(st): Shared, Path((kind, id)): Path<(String, String)>, Query(q): Query<PageQuery>) -> ApiResult<Collection> {
     if st.local.stale() {
         let state = st.clone();
         tokio::spawn(async move {
             rescan(&state).await;
         });
     }
-    let mut page = load_collection(&st, &kind, &id).await?;
+    let seen = if q.fresh { None } else { seen_collection(&st, &kind, &id).await };
+    let mut page = match seen {
+        Some(page) => page,
+        None => load_collection(&st, &kind, &id).await?,
+    };
     let origin = format!("http://{}:{}", st.config.api.host, st.config.api.port);
     for t in page.tracks.iter_mut().filter(|t| t.uri.starts_with("spotify:local:")) {
         let found = st.local.present(&t.uri);
@@ -902,15 +941,33 @@ async fn load_collection(st: &AppState, kind: &str, id: &str) -> anyhow::Result<
     if kind == "local" {
         return Ok(local_collection(st));
     }
-    if !crate::ids::is_id(id) || !matches!(kind, "playlist" | "album" | "collection") {
-        anyhow::bail!("invalid collection");
+    let Some(key) = page_key(kind, id) else { anyhow::bail!("invalid collection") };
+    let current = async || st.collections.read().await.get(&key).filter(|(at, _)| at.elapsed() < PAGE_TTL).map(|(_, page)| page.clone());
+    if let Some(page) = current().await {
+        return Ok(page);
     }
-    let key = format!("{kind}:{id}");
-    if let Some((at, page)) = st.collections.read().await.get(&key)
-        && at.elapsed() < Duration::from_secs(120) {
-            return Ok(page.clone());
-        }
+    let turn = st.loading.lock().map(|mut loading| loading.entry(key.clone()).or_default().clone()).unwrap_or_default();
+    let _turn = turn.lock().await;
+    if let Some(page) = current().await {
+        return Ok(page);
+    }
     let me = st.me().await?;
+    let session = st.engine.session().await;
+    // Whether anything changed since the list was last read costs one request
+    // of the library session, and none of the Web API quota.
+    let mut revision = String::new();
+    if kind == "playlist"
+        && let Some(session) = &session
+        && let Ok(Ok(contents)) = tokio::time::timeout(Duration::from_secs(4), crate::native::playlist_contents(session, id)).await {
+            revision = contents.revision;
+        }
+    if kind != "collection"
+        && let Some(kept) = crate::pages::read(&key, &me.id).await
+        && kept.age() < Duration::from_secs(12 * 3600)
+        && (kind == "album" || !revision.is_empty() && kept.revision == revision) {
+            st.collections.write().await.insert(key, (Instant::now(), kept.page.clone()));
+            return Ok(kept.page);
+        }
     let page = match kind {
         "playlist" => match collection::playlist(&st.web, &me, id).await {
             Ok(page) => page,
@@ -934,27 +991,7 @@ async fn load_collection(st: &AppState, kind: &str, id: &str) -> anyhow::Result<
             }
             page
         }
-        _ => match collection::liked(&st.web, &me).await {
-            Ok(mut page) => {
-                let missing: Vec<collection::TrackRow> = match st.engine.session().await {
-                    Some(session) => crate::native::collection_set(&session, "collection")
-                        .await
-                        .iter()
-                        .filter(|uri| uri.starts_with("spotify:local:") && !page.tracks.iter().any(|t| &t.uri == *uri))
-                        .filter_map(|uri| collection::local_row(uri))
-                        .collect(),
-                    None => Vec::new(),
-                };
-                page.tracks.splice(0..0, missing);
-                page
-            }
-            Err(web_err) => match st.engine.session().await {
-                Some(session) => collection::liked_native(&session, &me)
-                    .await
-                    .inspect_err(|e| tracing::warn!("liked via web: {web_err:#}; native: {e:#}"))?,
-                None => return Err(web_err),
-            },
-        },
+        _ => liked_songs(st, &me, session.as_ref()).await?,
     };
     if !page.partial {
         let mut cache = st.collections.write().await;
@@ -963,9 +1000,43 @@ async fn load_collection(st: &AppState, kind: &str, id: &str) -> anyhow::Result<
             && let Some(oldest) = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
                 cache.remove(&oldest);
             }
-        cache.insert(key, (Instant::now(), page.clone()));
+        cache.insert(key.clone(), (Instant::now(), page.clone()));
+        drop(cache);
+        crate::pages::write(&key, &me.id, revision, page.clone()).await;
     }
     Ok(page)
+}
+
+/// Liked Songs: through the library session, which costs no quota and looks
+/// up only songs that are new, or else through the Web API.
+async fn liked_songs(st: &AppState, me: &Me, session: Option<&librespot::core::session::Session>) -> anyhow::Result<Collection> {
+    if let Some(session) = session {
+        match collection::liked_native(session, me, false).await {
+            Ok(page) if !page.partial => return Ok(page),
+            Ok(_) => tracing::info!("some liked songs are missing, asking the Web API"),
+            Err(e) => tracing::warn!("liked songs via library session: {e:#}"),
+        }
+    }
+    let web_err = match collection::liked(&st.web, me).await {
+        Ok(mut page) => {
+            // The Web API leaves local files out.
+            if let Some(session) = session {
+                let missing: Vec<collection::TrackRow> = crate::native::collection_set(session, "collection")
+                    .await
+                    .iter()
+                    .filter(|uri| uri.starts_with("spotify:local:") && !page.tracks.iter().any(|t| &t.uri == *uri))
+                    .filter_map(|uri| collection::local_row(uri))
+                    .collect();
+                page.tracks.splice(0..0, missing);
+            }
+            return Ok(page);
+        }
+        Err(e) => e,
+    };
+    match session {
+        Some(session) => collection::liked_native(session, me, true).await.inspect_err(|e| tracing::warn!("liked via web: {web_err:#}; native: {e:#}")),
+        None => Err(web_err),
+    }
 }
 
 async fn saved(State(st): Shared, Id(id): Id) -> ApiResult<SavedState> {
@@ -988,7 +1059,7 @@ struct SavedBody {
 async fn update_saved(State(st): Shared, Id(id): Id, Json(b): Json<SavedBody>) -> ApiResult<SavedState> {
     if let Some(liked) = b.liked {
         st.save(&format!("spotify:track:{id}"), liked).await?;
-        st.collections.write().await.remove("collection:liked");
+        st.forget_page("collection:liked").await;
         st.library_stale().await;
     }
     let changes = b
@@ -1004,7 +1075,7 @@ async fn update_saved(State(st): Shared, Id(id): Id, Json(b): Json<SavedBody>) -
             tracing::warn!("playlist {playlist}: {e:#}");
             failed = Some(e);
         }
-        st.collections.write().await.remove(&format!("playlist:{playlist}"));
+        st.forget_page(&format!("playlist:{playlist}")).await;
         st.library_stale().await;
     }
     if let Some(e) = failed {
@@ -1328,7 +1399,7 @@ async fn edit_playlist(State(st): Shared, Id(id): Id, Json(b): Json<EditBody>) -
         return Err(anyhow::anyhow!("invalid playlist details").into());
     }
     crate::extras::edit_playlist(&st.web, &id, name, b.description.trim()).await?;
-    st.collections.write().await.remove(&format!("playlist:{id}"));
+    st.forget_page(&format!("playlist:{id}")).await;
     *st.library.write().await = None;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1341,7 +1412,7 @@ async fn delete_playlist(State(st): Shared, Id(id): Id) -> ApiResult<Value> {
             .inspect_err(|e| tracing::warn!("delete playlist {id} via web: {web_err:#}; native: {e:#}"))?;
     }
     st.index.remove_playlist(&id).await;
-    st.collections.write().await.remove(&format!("playlist:{id}"));
+    st.forget_page(&format!("playlist:{id}")).await;
     let removed = format!("spotify:playlist:{id}");
     let mut library = st.library.write().await;
     if let Some((_, items)) = library.as_mut() {

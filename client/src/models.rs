@@ -164,6 +164,19 @@ pub struct Collection {
     pub more: Vec<Card>,
     #[serde(default)]
     pub partial: bool,
+    /// As it was last seen: Spotify is still to be asked what changed.
+    #[serde(default)]
+    pub stale: bool,
+}
+
+impl Collection {
+    /// Whether showing `other` instead would change nothing to look at but
+    /// how long ago the songs were added.
+    pub fn same_as(&self, other: &Self) -> bool {
+        let head = |c: &Self| (c.title.clone(), c.description.clone(), c.meta.clone(), c.image.clone(), c.owner.clone(), c.partial);
+        let rows = |c: &Self| c.tracks.iter().map(|t| (t.uri.clone(), t.name.clone(), t.local_file)).collect::<Vec<_>>();
+        head(self) == head(other) && rows(self) == rows(other)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -38,7 +38,7 @@ Rustify takes a different approach:
 - Local files: play music from your own folders with its cover art, and add it to your Spotify playlists and Liked Songs, like Spotify's app
 - Mixed playlists: local files play in their place between Spotify songs, with shuffle and repeat for the whole list, and go on when Spotify's limits stop its own songs
 - Plugins and themes: install from a file, GitHub or drag and drop, with a safety check and a Spicetify compatibility layer
-- Disk caching and request pacing to stay within Spotify API rate limits
+- Disk caching and request pacing to stay within Spotify API rate limits: a playlist you have opened shows at once, also after a restart, and is checked for changes behind it
 
 ## Plugins and themes
 

@@ -20,7 +20,7 @@ pub struct Section {
     pub eyebrow: Option<String>,
     pub title: String,
     pub items: Vec<Card>,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
 }
 

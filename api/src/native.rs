@@ -1,4 +1,11 @@
-use librespot::core::session::Session;
+use librespot::{
+    core::{SpotifyUri, session::Session},
+    metadata::{Metadata, Track},
+    protocol::{
+        extended_metadata::{BatchedEntityRequest, BatchedExtensionResponse, EntityRequest, ExtensionQuery},
+        extension_kind::ExtensionKind,
+    },
+};
 use reqwest::{Method, header::HeaderMap};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -129,6 +136,10 @@ fn page_items(bytes: &[u8]) -> Vec<(String, i64, bool)> {
 }
 
 pub async fn collection_items(session: &Session, set: &str) -> anyhow::Result<Vec<(String, i64)>> {
+    collection_items_tried(session, set, 5).await
+}
+
+pub async fn collection_items_tried(session: &Session, set: &str, tries: u32) -> anyhow::Result<Vec<(String, i64)>> {
     let mut headers = HeaderMap::new();
     headers.insert("content-type", "application/vnd.collection-v2.spotify.proto".parse()?);
     let user = session.username();
@@ -141,7 +152,7 @@ pub async fn collection_items(session: &Session, set: &str) -> anyhow::Result<Ve
         let bytes = loop {
             match session.spclient().request(&Method::POST, "/collection/v2/paging", Some(headers.clone()), Some(&body)).await {
                 Ok(bytes) => break bytes,
-                Err(e) if attempt < 5 => {
+                Err(e) if attempt < tries => {
                     attempt += 1;
                     tracing::debug!("collection {set} page retry {attempt}: {e}");
                     tokio::time::sleep(std::time::Duration::from_millis(500 * 2u64.pow(attempt))).await;
@@ -510,8 +521,15 @@ pub async fn playlist_change(session: &Session, playlist_id: &str, uri: &str, ad
     send_changes(session, &format!("/playlist/v2/playlist/{playlist_id}/changes"), &list.revision, &op).await
 }
 
-/// The songs of a playlist in order, local files too, in one request.
-pub async fn playlist_uris(session: &Session, id: &str) -> anyhow::Result<Vec<String>> {
+/// What a playlist holds, as one request tells.
+pub struct Contents {
+    /// Changes with every edit of the playlist.
+    pub revision: String,
+    /// Its songs in order, local files too.
+    pub uris: Vec<String>,
+}
+
+pub async fn playlist_contents(session: &Session, id: &str) -> anyhow::Result<Contents> {
     use librespot::core::spotify_id::SpotifyId;
     use librespot::protocol::playlist4_external::SelectedListContent;
     use protobuf::Message;
@@ -519,7 +537,72 @@ pub async fn playlist_uris(session: &Session, id: &str) -> anyhow::Result<Vec<St
     let id = SpotifyId::from_base62(id).map_err(|e| anyhow::anyhow!("{e}"))?;
     let bytes = session.spclient().get_playlist(&id).await?;
     let list = SelectedListContent::parse_from_bytes(&bytes)?;
-    Ok(list.contents.get_or_default().items.iter().map(|item| item.uri().to_owned()).collect())
+    Ok(Contents {
+        revision: list.revision().iter().map(|b| format!("{b:02x}")).collect(),
+        uris: list.contents.get_or_default().items.iter().map(|item| item.uri().to_owned()).collect(),
+    })
+}
+
+/// How many songs one request asks about.
+const BULK: usize = 100;
+
+fn bulk_request(uris: &[String]) -> BatchedEntityRequest {
+    BatchedEntityRequest {
+        entity_request: uris
+            .iter()
+            .map(|uri| EntityRequest {
+                entity_uri: uri.clone(),
+                query: vec![ExtensionQuery { extension_kind: ExtensionKind::TRACK_V4.into(), ..Default::default() }],
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// The songs of an answer. `None` stands for one Spotify no longer has; a
+/// song it could not look up now is left out.
+fn bulk_songs(answer: BatchedExtensionResponse) -> Vec<(String, Option<Track>)> {
+    use protobuf::Message;
+    answer
+        .extended_metadata
+        .into_iter()
+        .flat_map(|kind| kind.extension_data)
+        .filter_map(|entry| {
+            let status = entry.header.get_or_default().status_code;
+            let parsed = SpotifyUri::from_uri(&entry.entity_uri).ok()?;
+            let track = entry
+                .extension_data
+                .as_ref()
+                .and_then(|data| <Track as Metadata>::Message::parse_from_bytes(&data.value).ok())
+                .and_then(|message| Track::parse(&message, &parsed).ok());
+            (track.is_some() || matches!(status, 404 | 410)).then_some((entry.entity_uri, track))
+        })
+        .collect()
+}
+
+/// Looks up many songs in few requests. Songs missing from the answer could
+/// not be looked up now.
+pub async fn songs(session: &Session, uris: &[String]) -> HashMap<String, Option<Track>> {
+    use futures::StreamExt;
+
+    futures::stream::iter(uris.chunks(BULK).map(<[String]>::to_vec))
+        .map(|part| async move {
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                match session.spclient().get_extended_metadata(bulk_request(&part)).await {
+                    Ok(answer) => return bulk_songs(answer),
+                    Err(e) => tracing::warn!("{} songs at once: {e}", part.len()),
+                }
+            }
+            Vec::new()
+        })
+        .buffer_unordered(4)
+        .flat_map(futures::stream::iter)
+        .collect()
+        .await
 }
 
 pub async fn rootlist_remove(session: &Session, uri: &str) -> anyhow::Result<()> {
@@ -547,4 +630,47 @@ pub async fn artist_stats(session: &Session, id: &str) -> Option<(String, bool)>
     let listeners = accessory.strip_suffix(" monthly listeners").unwrap_or_default().to_owned();
     let verified = String::from_utf8_lossy(&raw).contains("\"verified\":true");
     Some((listeners, verified))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use librespot::protocol::{entity_extension_data::EntityExtensionData, extended_metadata::EntityExtensionDataArray, metadata};
+    use protobuf::Message;
+
+    fn answer(uri: &str, status: i32, name: Option<&str>) -> EntityExtensionData {
+        let mut entry = EntityExtensionData { entity_uri: uri.into(), ..Default::default() };
+        entry.header.mut_or_insert_default().status_code = status;
+        if let Some(name) = name {
+            let mut track = metadata::Track::new();
+            track.set_gid(vec![7; 16]);
+            track.set_name(name.into());
+            track.set_duration(65_000);
+            track.album.mut_or_insert_default().set_gid(vec![9; 16]);
+            track.album.mut_or_insert_default().set_name("Album".into());
+            entry.extension_data.mut_or_insert_default().value = track.write_to_bytes().unwrap();
+        }
+        entry
+    }
+
+    #[test]
+    fn a_hundred_songs_are_asked_for_at_once() {
+        let uris: Vec<String> = (0..BULK).map(|i| format!("spotify:track:{i}")).collect();
+        let request = bulk_request(&uris);
+        assert_eq!(request.entity_request.len(), BULK);
+        assert_eq!(request.entity_request[3].entity_uri, "spotify:track:3");
+        assert_eq!(request.entity_request[3].query[0].extension_kind, ExtensionKind::TRACK_V4.into());
+    }
+
+    #[test]
+    fn songs_of_a_bulk_answer_are_found_gone_or_left_for_later() {
+        let (here, gone, later) = ("spotify:track:4uLU6hMCjMI75M1A2tKUQC", "spotify:track:7ouMYWpwJ422jRcDASZB7P", "spotify:track:0VjIjW4GlUZAMYd2vXMi3b");
+        let entries = vec![answer(here, 200, Some("Song")), answer(gone, 404, None), answer(later, 503, None)];
+        let list = EntityExtensionDataArray { extension_data: entries, ..Default::default() };
+        let found = bulk_songs(BatchedExtensionResponse { extended_metadata: vec![list], ..Default::default() });
+        assert_eq!(found.len(), 2);
+        assert_eq!((found[0].0.as_str(), found[0].1.as_ref().unwrap().name.as_str()), (here, "Song"));
+        assert_eq!((found[1].0.as_str(), found[1].1.is_none()), (gone, true));
+    }
 }

@@ -10,6 +10,7 @@ mod local;
 mod models;
 mod native;
 mod oauth;
+mod pages;
 mod plan;
 mod player;
 mod routes;

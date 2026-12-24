@@ -1012,7 +1012,22 @@ async fn self_load_collection(ctx: Ctx, route: Route, kind: String, id: String, 
             store.set_collection_loading(true);
         }
     });
-    match ctx.api.get_slow::<models::Collection>(&path).await {
+    let mut result = ctx.api.get_slow::<models::Collection>(&path).await;
+    // What was seen last shows at once, and Spotify is asked behind it.
+    if let Ok(seen) = &result
+        && seen.stale {
+            let (shown, page) = (route.clone(), seen.clone());
+            ctx.ui_then_images(move |app| pages::set_collection(app, &shown, &page));
+            match ctx.api.get_slow::<models::Collection>(&format!("{path}?fresh=true")).await {
+                Ok(fresh) if fresh.same_as(seen) => return,
+                Ok(fresh) => result = Ok(fresh),
+                Err(e) => {
+                    tracing::warn!("collection refresh: {e}");
+                    return;
+                }
+            }
+        }
+    match result {
         Ok(page) => {
             let partial = page.partial;
             let shown = route.clone();

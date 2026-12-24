@@ -1143,7 +1143,7 @@ async fn category(State(st): Shared, Path(key): Path<String>) -> ApiResult<crate
 
 /// The queue of a mixed list, which neither player knows in full.
 async fn planned_queue(st: &AppState) -> Option<crate::extras::Queue> {
-    let (now, next) = st.engine.upcoming(50)?;
+    let (now, next) = st.engine.upcoming(crate::plan::SHOWN)?;
     let origin = format!("http://{}:{}", st.config.api.host, st.config.api.port);
     let mut rows: std::collections::HashMap<String, collection::TrackRow> = Default::default();
     let wanted: std::collections::HashSet<&String> = next.iter().chain([&now]).collect();
@@ -1263,6 +1263,9 @@ async fn transfer(State(st): Shared, Json(b): Json<TransferBody>) -> ApiResult<V
     }
     crate::extras::transfer(&st.web, &b.id, b.play).await?;
     let own = st.engine.device().await.unwrap_or_default();
+    if b.id != own {
+        st.engine.hand_over().await;
+    }
     st.engine.set_remote((b.id != own).then(|| b.id.clone())).await;
     Ok(Json(json!({ "ok": true })))
 }

@@ -6,6 +6,8 @@
 
 /// The most songs handed to Spotify's player at once.
 const RUN: usize = 500;
+/// How many upcoming songs the queue shows.
+pub const SHOWN: usize = 50;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
@@ -180,6 +182,11 @@ impl Plan {
         true
     }
 
+    /// Goes to the last song of the run, to go on after it.
+    pub fn skip_run(&mut self) {
+        self.at = self.end.max(self.at + 1) - 1;
+    }
+
     /// Puts what comes after the current song in the other order. The run its
     /// player has is cut short here.
     pub fn shuffle(&mut self, on: bool) {
@@ -242,7 +249,12 @@ impl Plan {
             let next = (*at..self.order.len()).filter_map(|at| self.item(at)).map(|item| &item.uri);
             next.zip(uris).all(|(planned, asked)| planned == asked) && self.order.len() - at >= uris.len()
         });
-        let Some(at) = found else { return false };
+        // One song may as well be asked for by itself. It counts as a click in
+        // the queue only at the end of what the queue shows.
+        let last = |at: usize| at + 1 == self.order.len() || at == self.at + SHOWN;
+        let Some(at) = found.filter(|at| uris.len() > 1 || is_local(&uris[0]) || last(*at)) else {
+            return false;
+        };
         self.at = at;
         self.begin = at;
         self.end = at + 1;
@@ -366,6 +378,10 @@ mod tests {
         assert!(plan.jump(&["a".into(), "c".into()]));
         assert_eq!(plan.start(), Start::Songs(vec!["a".into(), "c".into()]));
         assert!(!plan.jump(&["b".into()]), "already played");
+        assert!(plan.jump(&["c".into()]), "the end of the queue");
+        let mut plan = Plan::new(list(&["a", "b", "FILE", "c"]), None, false, None).unwrap();
+        assert!(!plan.jump(&["b".into()]), "b alone, not the list from b on");
+        assert!(plan.jump(&[FILE.into()]));
     }
 
     #[test]

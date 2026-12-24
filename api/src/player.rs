@@ -330,6 +330,7 @@ impl Engine {
         let mut last: Option<(String, bool, u32)> = None;
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
+            self.pass_silence();
             if self.remote().await.is_none() {
                 last = None;
                 continue;
@@ -348,7 +349,9 @@ impl Engine {
     }
 
     pub async fn set_remote(&self, device: Option<String>) {
-        if device.is_some() {
+        // A device that only was the last to play takes nothing from a local
+        // file, which Spotify does not know of.
+        if device.is_some() && self.external_plugin().is_none() {
             self.drop_plan(false).await;
         }
         let mut remote = self.remote.write().await;
@@ -356,6 +359,12 @@ impl Engine {
             *remote = device;
             *self.remote_state.write().await = None;
         }
+    }
+
+    /// Lets go of what plays here for another device to go on.
+    pub async fn hand_over(&self) {
+        self.drop_plan(false).await;
+        self.stop_external().await;
     }
 
     pub fn name_followed(&self, device: &str, name: &str) {
@@ -753,7 +762,13 @@ impl Engine {
             }),
             Err(_) => None,
         };
-        let Some((context, playing)) = remote.or_else(read_last) else { return };
+        // Spotify does not know the list a run of a plan came from.
+        let last = read_last();
+        let found = match (remote, last) {
+            (Some((None, playing)), Some((context, own))) if own.uri == playing.uri => Some((context, playing)),
+            (remote, last) => remote.or(last),
+        };
+        let Some((context, playing)) = found else { return };
         if playing.uri.is_empty() {
             return;
         }
@@ -826,7 +841,11 @@ impl Engine {
             2 => "track",
             _ => "off",
         };
-        let context = state.get("context").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_owned);
+        // Spotify's player plays a run of a plan, not the list the listener
+        // sees, and with its own shuffle and repeat off.
+        let planned = self.planned(|active| active.plan.context.clone());
+        let plan_plays = planned.is_some();
+        let context = planned.unwrap_or_else(|| state.get("context").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_owned));
         if let Some(playing) = &track {
             self.take_staged();
             self.remember_last(context.clone(), playing).await;
@@ -834,18 +853,14 @@ impl Engine {
         if !paused {
             self.set_remote(None).await;
         }
-        // Spotify's player plays a run of a plan, not the list the listener
-        // sees, and with its own shuffle and repeat off.
-        let planned = self.planned(|active| active.plan.context.clone());
         let kept = self.kept_modes();
         if !paused {
             self.correct_modes(shuffle, repeat).await;
         }
-        let plan_plays = planned.is_some();
         self.update(|s| {
             if track.is_some() {
                 s.track = track;
-                s.context = planned.unwrap_or(context);
+                s.context = context;
             }
             s.is_playing = !paused;
             s.position_ms = position;
@@ -995,6 +1010,7 @@ impl Engine {
             let Err(e) = result else { return Ok(()) };
             if strict {
                 self.drop_plan(true).await;
+                self.update(|s| s.is_playing = false).await;
                 return Err(e);
             }
             tracing::warn!("skipping a song of a mixed list: {e:#}");
@@ -1002,6 +1018,24 @@ impl Engine {
                 self.rest_planned().await;
                 return Err(e);
             }
+        }
+    }
+
+    /// Goes on when Spotify took a run and played none of it: its songs may be
+    /// unavailable where the listener is.
+    fn pass_silence(self: &Arc<Self>) {
+        let due = self.planned(|active| {
+            let silent = active.starting.is_some_and(|since| since.elapsed() > STARTING + LETTING_GO);
+            if !silent || active.plan.current().is_local() {
+                return None;
+            }
+            active.failures += 1;
+            (active.failures <= active.plan.len().min(MAX_FAILURES)).then(|| active.claim())
+        });
+        if let Some(Some(turn)) = due {
+            tracing::warn!("Spotify played nothing of a mixed list's songs");
+            self.planned(|active| active.plan.skip_run());
+            self.advance_soon(turn);
         }
     }
 
@@ -1429,6 +1463,7 @@ impl Engine {
             }
             return attempt;
         }
+        self.planned(|active| active.starting = None);
         self.begin("toggle");
         self.call("togglePlay", &[]);
         Ok(())
@@ -1442,6 +1477,7 @@ impl Engine {
         if let Some(result) = self.remote_command("PUT", "/me/player/pause", None).await {
             return result;
         }
+        self.planned(|active| active.starting = None);
         self.begin("pause");
         self.call("pause", &[]);
         Ok(())
@@ -1947,6 +1983,33 @@ mod tests {
         assert!(stage.told().contains("rustify.watch(\"q\")"));
         stage.say(json!({ "type": "turn", "uri": "q" })).await;
         assert!(stage.plays_file("Song"));
+    }
+
+    #[tokio::test]
+    async fn a_run_spotify_plays_nothing_of_is_passed() {
+        let stage = Stage::new().await;
+        stage.play(&["gone", "gone too", FILE], Some(0)).await;
+        stage.engine.pass_silence();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!stage.plays_file("Song"), "it may still start");
+        stage.engine.planned(|active| active.starting = active.starting.map(|at| at - STARTING - LETTING_GO)).unwrap();
+        stage.engine.pass_silence();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(stage.plays_file("Song"));
+        // Paused before it started: that is no failure.
+        stage.play(&["a", FILE], Some(0)).await;
+        stage.engine.pause().await.unwrap();
+        assert!(stage.engine.planned(|active| active.starting.is_none()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_file_playing_here_outlasts_an_idle_device_but_not_a_transfer() {
+        let stage = Stage::new().await;
+        stage.play(&[FILE, "a"], Some(0)).await;
+        stage.engine.set_remote(Some("phone".into())).await;
+        assert!(stage.engine.upcoming(1).is_some());
+        stage.engine.hand_over().await;
+        assert!(stage.engine.upcoming(1).is_none() && stage.engine.external_plugin().is_none());
     }
 
     /// Spotify plays the copy of a song that is licensed where one lives, and

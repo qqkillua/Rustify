@@ -19,6 +19,7 @@ pub struct WebApi {
     blocked: Arc<Mutex<HashMap<String, Instant>>>,
     lanes: Arc<tokio::sync::Semaphore>,
     pause: Arc<Mutex<Option<Instant>>>,
+    base: Arc<str>,
 }
 
 fn endpoint(method: &Method, path: &str) -> String {
@@ -85,7 +86,13 @@ impl WebApi {
             blocked,
             lanes: Arc::new(tokio::sync::Semaphore::new(4)),
             pause: Arc::new(Mutex::new(None)),
+            base: BASE.into(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn at(auth: Arc<Auth>, base: &str) -> Self {
+        Self { base: base.into(), ..Self::new(auth) }
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
@@ -140,7 +147,7 @@ impl WebApi {
         let url = if path.starts_with("http") {
             path.to_owned()
         } else {
-            format!("{BASE}{path}")
+            format!("{}{path}", self.base)
         };
 
         let mut refreshed = false;

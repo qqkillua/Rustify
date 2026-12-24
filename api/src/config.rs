@@ -34,6 +34,9 @@ impl Config {
     }
 
     pub fn data_dir() -> PathBuf {
+        #[cfg(test)]
+        return std::env::temp_dir().join("rustify-tests");
+        #[cfg(not(test))]
         dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("Rustify")

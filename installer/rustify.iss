@@ -6,7 +6,7 @@
 AppId={{6C2B7E2A-4F0B-4C1E-9D7A-52A6F8B3D911}
 AppName={#AppName}
 AppVersion={#AppVersion}
-AppVerName={#AppName} {#AppVersion}
+AppVerName={#AppName} {#AppVersion} (mixed playlists)
 AppPublisher=Zyhloh
 DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}

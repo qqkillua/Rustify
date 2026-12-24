@@ -18,6 +18,7 @@ function push(s) {
   }
   const t = s.track_window && s.track_window.current_track;
   if (t && window.rustifyAudio) rustifyAudio.track(t.uri);
+  ending.again();
   describe(s, t);
   send({
     type: "state",
@@ -27,9 +28,11 @@ function push(s) {
       shuffle: s.shuffle,
       repeat: s.repeat_mode,
       context: s.context && s.context.uri,
+      left: (s.track_window && s.track_window.next_tracks || []).length,
       track: t && {
         id: t.id,
         uri: t.uri,
+        linked: (t.linked_from && t.linked_from.uri) || "",
         name: t.name,
         duration: t.duration_ms,
         artists: (t.artists || []).map(a => ({ name: a.name, uri: a.uri })),
@@ -63,8 +66,8 @@ function bindMediaKeys() {
   const actions = {
     play: () => (external.active ? external.play() : player.resume()),
     pause: () => (external.active ? external.pause() : player.pause()),
-    nexttrack: () => (external.active ? send({ type: "external", event: "next" }) : player.nextTrack()),
-    previoustrack: () => (external.active ? send({ type: "external", event: "previous" }) : player.previousTrack()),
+    nexttrack: () => (external.active ? send({ type: "external", event: "next" }) : rustify.planned ? send({ type: "key", event: "next" }) : player.nextTrack()),
+    previoustrack: () => (external.active ? send({ type: "external", event: "previous" }) : rustify.planned ? send({ type: "key", event: "previous" }) : player.previousTrack()),
     seekto: d => (external.active ? external.seek(d.seekTime * 1000) : player.seek(Math.round(d.seekTime * 1000))),
   };
   for (const [action, run] of Object.entries(actions)) {
@@ -170,7 +173,63 @@ const external = (() => {
 
 window.rustifyExternal = external;
 
+// Tells when a song is about to end, for a list whose next song Spotify's
+// player does not have. The clock runs in a worker: a page nobody sees has
+// its own timers slowed down.
+const ending = (() => {
+  const EARLY = 300;
+  let uri = null;
+  let round = 0;
+  let clock = null;
+  const calls = new Map();
+  try {
+    clock = new Worker(URL.createObjectURL(new Blob(["onmessage = e => setTimeout(() => postMessage(e.data.id), e.data.ms)"], { type: "text/javascript" })));
+    clock.onmessage = e => {
+      const run = calls.get(e.data);
+      calls.delete(e.data);
+      if (run) run();
+    };
+    clock.onerror = () => (clock = null);
+  } catch (_) {
+    clock = null;
+  }
+  const after = (ms, run) => {
+    if (!clock) return void setTimeout(run, ms);
+    calls.clear();
+    calls.set(round, run);
+    clock.postMessage({ id: round, ms });
+  };
+  const check = async mine => {
+    if (mine !== round || !uri || !player || external.active) return;
+    const s = await Promise.resolve(player.getCurrentState()).catch(() => null);
+    if (mine !== round || !uri) return;
+    const t = s && s.track_window && s.track_window.current_track;
+    // Paused, repeated or another song: the player's next state asks again.
+    if (!t || t.uri !== uri || s.paused || s.repeat_mode === 2) return;
+    const left = (s.duration || t.duration_ms) - s.position;
+    if (left <= EARLY) {
+      uri = null;
+      send({ type: "turn", uri: t.uri });
+      return;
+    }
+    after(Math.min(left - EARLY + 10, 5000), () => check(mine));
+  };
+  const again = () => {
+    if (uri) check(++round);
+  };
+  return {
+    watch(next) {
+      uri = next;
+      round += 1;
+      again();
+    },
+    again,
+  };
+})();
+
 window.rustify = {
+  planned: false,
+  watch: uri => ending.watch(uri),
   token(t) {
     waiters.splice(0).forEach(cb => cb(t));
   },

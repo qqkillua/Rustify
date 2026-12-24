@@ -5,6 +5,7 @@ use crate::{
     config::Config,
     home,
     models::{ArtistInfo, AuthStatus, Card, Home, Me, image, s},
+    plan::{Item, Plan, is_local},
     player::Engine,
     web::WebApi,
 };
@@ -81,7 +82,8 @@ type Shared = State<Arc<AppState>>;
 impl AppState {
     pub fn new(config: Config, auth: Arc<Auth>) -> Arc<Self> {
         let web = WebApi::new(auth.clone());
-        let engine = Engine::new(config.player.initial_volume, auth.clone(), web.clone());
+        let local = Arc::new(crate::local::Library::load());
+        let engine = Engine::new(&config, auth.clone(), web.clone(), local.clone());
         Arc::new(Self {
             web,
             config,
@@ -101,7 +103,7 @@ impl AppState {
             library_turn: tokio::sync::Mutex::new(()),
             refreshing: std::sync::Mutex::new(Default::default()),
             indexed_at: RwLock::new(None),
-            local: Arc::new(crate::local::Library::load()),
+            local,
         })
     }
 
@@ -422,7 +424,7 @@ async fn plugin_audio(State(st): Shared, Json(b): Json<PluginAudioBody>) -> ApiR
         clip(&mut track.artist, 200);
         clip(&mut track.album, 200);
         clip(&mut track.id, 100);
-        st.engine.load_external(&b.plugin, track).await?;
+        st.engine.load_plugin(&b.plugin, track).await?;
     } else {
         st.engine.external_command(&b.plugin, &b.action, b.value).await?;
     }
@@ -581,12 +583,69 @@ struct LocalPlayBody {
     context: Option<String>,
 }
 
+/// A plan for a list with at least one file of this computer in it: Spotify's
+/// player would skip that. Songs neither player has are left out.
+async fn plan_of(st: &AppState, list: Vec<(String, String)>, start: Option<usize>, context: Option<String>) -> Option<Plan> {
+    let mut files = false;
+    let mut from = None;
+    let mut items = Vec::with_capacity(list.len());
+    for (i, (uri, name)) in list.into_iter().enumerate() {
+        if start == Some(i) {
+            from = Some(items.len());
+        }
+        let file = is_local(&uri) && st.local.matching(&uri).is_some();
+        files |= file;
+        if file || crate::ids::is_uri(&uri, &["track", "episode"]) {
+            items.push(Item::new(uri, &name));
+        }
+    }
+    if !files {
+        return None;
+    }
+    let shuffled = st.engine.shuffles().await;
+    Plan::new(items, if start.is_some() { Some(from?) } else { None }, shuffled, context)
+}
+
+/// The plan for a playlist or Liked Songs, when local files are in it.
+async fn mixed(st: &AppState, context: &str, offset: Option<&str>) -> Option<Plan> {
+    if !st.local.any() || st.engine.follows_other_device().await {
+        return None;
+    }
+    let liked = context == "collection" || crate::ids::is_liked_uri(context);
+    let key = if liked {
+        "collection:liked".to_owned()
+    } else {
+        format!("playlist:{}", context.strip_prefix("spotify:playlist:")?)
+    };
+    let known = st.collections.read().await.get(&key).map(|(_, page)| page.tracks.iter().map(|t| (t.uri.clone(), t.name.clone())).collect::<Vec<_>>());
+    let list = match known {
+        Some(list) => list,
+        None => {
+            // Asked through the library session, which costs no quota.
+            let session = st.engine.session().await?;
+            let uris = async {
+                match key.strip_prefix("playlist:") {
+                    Some(id) => crate::native::playlist_uris(&session, id).await,
+                    None => crate::native::collection_items(&session, "collection").await.map(|items| items.into_iter().map(|(uri, _)| uri).collect()),
+                }
+            };
+            let uris: Vec<String> = tokio::time::timeout(Duration::from_secs(4), uris).await.ok()?.inspect_err(|e| tracing::warn!("songs of {context}: {e:#}")).ok()?;
+            uris.into_iter().map(|uri| (uri, String::new())).collect()
+        }
+    };
+    let start = match offset {
+        Some(offset) => Some(list.iter().position(|(uri, _)| uri == offset)?),
+        None => None,
+    };
+    plan_of(st, list, start, context.starts_with("spotify:").then(|| context.to_owned())).await
+}
+
 async fn local_play(State(st): Shared, Json(b): Json<LocalPlayBody>) -> ApiResult<Value> {
     if b.uris.len() > 10_000 {
         return Err(anyhow::anyhow!("too many songs").into());
     }
     let Some(start) = b.uris.get(b.index) else { return Err(anyhow::anyhow!("nothing to play").into()) };
-    let Some(first) = st.local.present(start) else {
+    if st.local.present(start).is_none() {
         if st.local.matching(start).is_some() {
             let state = st.clone();
             tokio::spawn(async move {
@@ -595,34 +654,15 @@ async fn local_play(State(st): Shared, Json(b): Json<LocalPlayBody>) -> ApiResul
             return Ok(Json(json!({ "handled": false, "missing": true })));
         }
         return Ok(Json(json!({ "handled": false })));
-    };
-    let streamed = |uri: &str| crate::ids::is_uri(uri, &["track", "episode"]);
-    let after = b.uris.iter().skip(b.index).position(|uri| streamed(uri)).map(|offset| b.index + offset);
-    let resume = after.map(|at| {
-        let context = b.context.clone().filter(|c| crate::ids::is_uri(c, &["album", "playlist"]) || crate::ids::is_liked_uri(c));
-        let rest: Vec<String> = b.uris[at..].iter().filter(|uri| streamed(uri)).take(800).cloned().collect();
-        (context, rest)
-    });
-    let mut queue = Vec::new();
-    let mut index = 0;
-    for (i, uri) in b.uris.iter().enumerate().take(after.unwrap_or(b.uris.len())) {
-        let found = if i == b.index { Some(first.clone()) } else { st.local.present(uri) };
-        if let Some(track) = found {
-            if i == b.index {
-                index = queue.len();
-            }
-            queue.push(crate::player::ExternalTrack {
-                url: format!("/local/stream/{}", track.token),
-                image: track.art_path().map(|path| format!("http://{}:{}{path}", st.config.api.host, st.config.api.port)).unwrap_or_default(),
-                title: track.title,
-                artist: track.artist,
-                album: track.album,
-                id: track.uri,
-                start_ms: 0,
-            });
-        }
     }
-    st.engine.play_local(queue, index, resume).await?;
+    let context = b.context.filter(|c| crate::ids::is_uri(c, &["album", "playlist"]) || crate::ids::is_liked_uri(c));
+    let names: std::collections::HashMap<String, String> =
+        st.collections.read().await.values().flat_map(|(_, page)| page.tracks.iter().map(|t| (t.uri.clone(), t.name.clone()))).collect();
+    let list = b.uris.iter().map(|uri| (uri.clone(), names.get(uri).cloned().unwrap_or_default())).collect();
+    let Some(plan) = plan_of(&st, list, Some(b.index), context).await else {
+        return Ok(Json(json!({ "handled": false })));
+    };
+    st.engine.play_plan(plan, true).await?;
     Ok(Json(json!({ "handled": true })))
 }
 
@@ -1101,7 +1141,34 @@ async fn category(State(st): Shared, Path(key): Path<String>) -> ApiResult<crate
     Ok(Json(crate::search::category(&st.web, &key, made_for).await?))
 }
 
+/// The queue of a mixed list, which neither player knows in full.
+async fn planned_queue(st: &AppState) -> Option<crate::extras::Queue> {
+    let (now, next) = st.engine.upcoming(50)?;
+    let origin = format!("http://{}:{}", st.config.api.host, st.config.api.port);
+    let mut rows: std::collections::HashMap<String, collection::TrackRow> = Default::default();
+    let wanted: std::collections::HashSet<&String> = next.iter().chain([&now]).collect();
+    for (_, page) in st.collections.read().await.values() {
+        for t in page.tracks.iter().filter(|t| wanted.contains(&t.uri)) {
+            rows.entry(t.uri.clone()).or_insert_with(|| t.clone());
+        }
+    }
+    let row = |uri: &String| {
+        let file = is_local(uri).then(|| st.local.present(uri)).flatten();
+        let mut row = rows.get(uri).cloned().or_else(|| collection::local_row(uri))?;
+        if let Some(file) = file {
+            row.image = file.art_path().map(|path| format!("{origin}{path}"));
+            row.local_file = true;
+        }
+        Some(row)
+    };
+    let known = next.iter().all(|uri| is_local(uri) || rows.contains_key(uri));
+    known.then(|| crate::extras::Queue { now: row(&now), next: next.iter().filter_map(row).collect() })
+}
+
 async fn queue(State(st): Shared) -> ApiResult<crate::extras::Queue> {
+    if let Some(queue) = planned_queue(&st).await {
+        return Ok(Json(queue));
+    }
     let live = crate::extras::queue(&st.web).await;
     if let Ok(queue) = &live
         && queue.now.is_some() {
@@ -1125,10 +1192,16 @@ async fn queue(State(st): Shared) -> ApiResult<crate::extras::Queue> {
 }
 
 async fn active_device(State(st): Shared) -> ApiResult<Value> {
+    if let Some(name) = st.engine.followed().await {
+        return Ok(Json(json!({ "elsewhere": name })));
+    }
     let own = st.engine.device().await.unwrap_or_default();
     let list = crate::extras::devices(&st.web).await?;
     let other = list.iter().find(|d| d.active && d.id != own);
     st.engine.set_remote(other.map(|d| d.id.clone())).await;
+    if let Some(other) = other {
+        st.engine.name_followed(&other.id, &other.name);
+    }
     Ok(Json(json!({ "elsewhere": other.map(|d| d.name.clone()).unwrap_or_default() })))
 }
 
@@ -1314,6 +1387,7 @@ async fn player_queue(State(st): Shared, Json(b): Json<QueueBody>) -> ApiResult<
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
         st.web.post(&format!("/me/player/queue?uri={uri}{device}"), None).await?;
+        st.engine.note_queued(std::slice::from_ref(uri)).await;
     }
     Ok(Json(json!({ "queued": count })))
 }
@@ -1340,6 +1414,12 @@ async fn player_play(State(st): Shared, body: Option<Json<PlayBody>>) -> ApiResu
     let context_ok = context
         .as_deref()
         .is_none_or(|c| c == "collection" || crate::ids::is_uri(c, &["album", "playlist", "artist", "show", "track"]) || crate::ids::is_liked_uri(c));
+    // A click in the queue of a mixed list sends the songs from there on.
+    if context.is_none()
+        && let Some(result) = st.engine.jump(&uris).await {
+            result?;
+            return Ok(Json(json!({ "ok": true })));
+        }
     let tracks_ok = uris.len() <= 800 && uris.iter().all(|u| crate::ids::is_uri(u, &["track", "episode"]));
     let offset_ok = offset.as_deref().is_none_or(|u| crate::ids::is_uri(u, &["track", "episode"]));
     if !(context_ok && tracks_ok && offset_ok) {
@@ -1363,6 +1443,10 @@ async fn context_tracks(st: &AppState, context: &str) -> Vec<String> {
 }
 
 async fn play_or_expand(st: &AppState, context: Option<String>, uris: Vec<String>, offset: Option<String>, radio: bool) -> anyhow::Result<()> {
+    if let (Some(context), false) = (&context, radio)
+        && let Some(plan) = mixed(st, context, offset.as_deref()).await {
+            return st.engine.play_plan(plan, offset.is_some()).await;
+        }
     let first = st.engine.play(context.clone(), uris, offset.clone(), radio).await;
     let (Err(e), Some(context), false) = (&first, context, radio) else { return first };
     let refused = { let m = format!("{e:#}"); m.contains("403") || m.contains("404") };

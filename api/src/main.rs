@@ -10,11 +10,16 @@ mod local;
 mod models;
 mod native;
 mod oauth;
+mod plan;
 mod player;
 mod routes;
 mod vault;
 mod search;
 mod web;
+#[cfg(windows)]
+mod webplayer;
+#[cfg(not(windows))]
+#[path = "webplayer_none.rs"]
 mod webplayer;
 
 use auth::Auth;

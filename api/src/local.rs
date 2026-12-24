@@ -221,7 +221,10 @@ impl Library {
     fn install(&self, mut tracks: Vec<LocalTrack>) {
         let mut map = HashMap::new();
         for t in &mut tracks {
-            t.token = token();
+            // A file already playing is still read under its token.
+            if t.token.is_empty() {
+                t.token = token();
+            }
             map.insert(t.token.clone(), t.path.clone());
         }
         tracks.sort_by(|a, b| a.artist.to_lowercase().cmp(&b.artist.to_lowercase()).then(a.album.cmp(&b.album)).then(a.title.cmp(&b.title)));
@@ -262,6 +265,41 @@ impl Library {
         }
         self.install(tracks);
         count
+    }
+
+    /// A library of files that exist, under the given uris.
+    #[cfg(test)]
+    pub fn of(uris: &[&str]) -> Self {
+        let dir = Config::data_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let tracks = uris
+            .iter()
+            .map(|uri| {
+                let path = dir.join(format!("{}.mp3", hash(uri)));
+                std::fs::write(&path, b"").unwrap();
+                let song = parse_uri(uri).unwrap();
+                LocalTrack {
+                    id: hash(uri),
+                    uri: (*uri).to_owned(),
+                    title: song.title,
+                    artist: song.artist,
+                    album: song.album,
+                    duration_ms: song.seconds * 1000,
+                    path,
+                    token: String::new(),
+                    modified: 0,
+                    size: 0,
+                    art: false,
+                }
+            })
+            .collect();
+        let lib = Self { settings: RwLock::new(Settings { enabled: true, folders: Vec::new() }), ..Default::default() };
+        lib.install(tracks);
+        lib
+    }
+
+    pub fn any(&self) -> bool {
+        self.settings().enabled && self.tracks.read().is_ok_and(|t| !t.is_empty())
     }
 
     pub fn tracks(&self) -> Vec<LocalTrack> {

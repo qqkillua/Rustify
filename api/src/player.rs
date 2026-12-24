@@ -2,6 +2,7 @@ use crate::{
     auth::Auth,
     config::Config,
     models::{ArtistRef, NowPlaying, PlayerState},
+    plan::{Heard, Plan, Start},
     web::WebApi,
     webplayer::WebPlayer,
 };
@@ -36,16 +37,91 @@ pub struct Engine {
     token_pending: std::sync::atomic::AtomicBool,
     audio: std::sync::Mutex<AudioSettings>,
     external: std::sync::Mutex<Option<External>>,
-    local_queue: std::sync::Mutex<(Vec<ExternalTrack>, usize)>,
-    local_resume: std::sync::Mutex<Option<(Option<String>, Vec<String>)>>,
+    /// The id and name of the device last found to play instead of this one.
+    remote_name: Mutex<(String, String)>,
+    library: Arc<crate::local::Library>,
+    /// Where the page finds covers of local files.
+    origin: String,
+    plan: Mutex<Option<Active>>,
+    /// Shuffle and repeat as the listener left them, to give back to
+    /// Spotify's player: it plays the runs of a plan with both off.
+    modes: Mutex<Option<(bool, String)>>,
+    modes_sent: Mutex<Option<Instant>>,
+    /// Songs added to Spotify's queue by hand while a plan plays.
+    queued: Mutex<Vec<String>>,
+    turn: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    scripts: Mutex<Vec<String>>,
 }
 
 pub const LOCAL_PLAYER: &str = "@local";
+
+/// How often another device is asked what it plays. Its position is reckoned
+/// in between: every question spends the Web API quota.
+const FOLLOWING: Duration = Duration::from_secs(15);
+/// How long a song of a plan may take to start. Until then Spotify's player
+/// still speaks of the song before it.
+const STARTING: Duration = Duration::from_secs(10);
+/// After this long, another song than the one asked for is a copy of it.
+const COPY_GRACE: Duration = Duration::from_millis(1500);
+/// How long Spotify's player may go on after a local file took over.
+const LETTING_GO: Duration = Duration::from_secs(8);
+/// The least time between two tries to set shuffle and repeat right.
+const MODES_SPACING: Duration = Duration::from_secs(5);
+/// How many songs in a row may fail before a plan gives up.
+const MAX_FAILURES: usize = 20;
+
+/// The plan that plays, and what is known of the player it is on.
+struct Active {
+    plan: Plan,
+    /// Counts the starts, so a turn decided before another start is dropped.
+    turns: u64,
+    starting: Option<Instant>,
+    /// The song whose end the page reports, for the next one to start.
+    watched: Option<String>,
+    heard: Option<Playing>,
+    /// The song heard before the one being started.
+    before: String,
+    /// A copy Spotify plays for a song, without saying which one it is for.
+    copy: Option<(String, String)>,
+    failures: usize,
+}
+
+struct Playing {
+    uri: String,
+    position: u64,
+    duration: u64,
+    paused: bool,
+    at: Instant,
+}
+
+impl Playing {
+    fn position_now(&self) -> u64 {
+        self.position + if self.paused { 0 } else { self.at.elapsed().as_millis() as u64 }
+    }
+
+    fn ending(&self) -> bool {
+        self.duration > 0 && self.position_now() + 3000 >= self.duration
+    }
+}
+
+/// What a state of Spotify's player means for the plan.
+#[derive(Debug, PartialEq)]
+enum Turn {
+    Show,
+    /// It is about the song before the one being started.
+    Wait,
+    /// The run is over: this start of the plan is due.
+    Next(u64),
+    /// Something else was put on, from a phone say.
+    Leave,
+}
 
 #[derive(Debug, Clone)]
 struct External {
     plugin: String,
     seq: u64,
+    since: Instant,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -123,8 +199,93 @@ impl AudioSettings {
     }
 }
 
+impl Active {
+    fn claim(&mut self) -> u64 {
+        self.turns += 1;
+        self.starting = Some(Instant::now());
+        self.watched = None;
+        self.turns
+    }
+
+    /// Watches the song playing when the plan goes on after it.
+    fn watch_end(&mut self, repeat: bool, queue_waits: bool) {
+        let ends = self.plan.ends_run() && self.plan.more(repeat) && !queue_waits;
+        self.watched = self.heard.as_ref().filter(|_| ends).map(|heard| heard.uri.clone());
+    }
+
+    fn follow(&mut self, state: &Value, repeat: bool, queued: &mut Vec<String>) -> Turn {
+        let text = |path: &str| state.pointer(path).and_then(Value::as_str).unwrap_or_default();
+        let number = |path: &str| state.pointer(path).and_then(Value::as_u64).unwrap_or(0);
+        let mut heard = Heard { uri: text("/track/uri"), linked: text("/track/linked"), name: text("/track/name") };
+        let paused = state.get("paused").and_then(Value::as_bool).unwrap_or(true);
+        let position = number("/position");
+        if let Some(since) = self.starting {
+            let known = self.plan.is_current(heard);
+            let other = !heard.uri.is_empty() && heard.uri != self.before && since.elapsed() > COPY_GRACE;
+            if (paused || !known && !other) && since.elapsed() < STARTING {
+                return Turn::Wait;
+            }
+            self.starting = None;
+            if !paused && !known && other && !foreign(text("/context"), self.plan.context.as_deref()) {
+                self.copy = Some((heard.uri.to_owned(), self.plan.current().uri.clone()));
+            }
+        }
+        let copy = self.copy.clone();
+        if let Some((_, own)) = copy.as_ref().filter(|(copy, _)| copy == heard.uri) {
+            heard.linked = own;
+        }
+        let more = self.plan.more(repeat);
+        let ending = self.heard.as_ref().is_some_and(Playing::ending);
+        if paused {
+            self.heard = self.heard.take().map(|heard| Playing { position, paused, at: Instant::now(), ..heard });
+            // It stops at the end of its list and goes back to the start.
+            let ended = ending && position == 0 && self.plan.ends_run() && more && queued.is_empty();
+            return if ended { Turn::Next(self.claim()) } else { Turn::Show };
+        }
+        if heard.uri.is_empty() {
+            return Turn::Show;
+        }
+        self.heard = Some(Playing { uri: heard.uri.to_owned(), position, duration: number("/track/duration"), paused, at: Instant::now() });
+        if self.plan.follow(heard) {
+            self.failures = 0;
+        } else if let Some(at) = queued.iter().position(|uri| uri == heard.uri || uri == heard.linked) {
+            queued.drain(..=at);
+        } else if foreign(text("/context"), self.plan.context.as_deref()) {
+            return Turn::Leave;
+        } else if self.plan.ends_run() && more {
+            return Turn::Next(self.claim());
+        } else if number("/left") == 0 && more {
+            self.watched = Some(heard.uri.to_owned());
+            return Turn::Show;
+        }
+        self.watch_end(repeat, !queued.is_empty());
+        Turn::Show
+    }
+}
+
+/// What another device plays by now, `since` it was asked. `None` when it is
+/// time to ask again: after a while, or once its song is over.
+fn reckoned(state: &PlayerState, since: Duration) -> Option<PlayerState> {
+    let mut state = state.clone();
+    if state.is_playing {
+        state.position_ms = state.position_ms.saturating_add(since.as_millis() as u32);
+        let over = state.track.as_ref().is_some_and(|track| track.duration_ms > 0 && state.position_ms > track.duration_ms);
+        if over && since > Duration::from_secs(4) {
+            return None;
+        }
+    }
+    (since < FOLLOWING).then_some(state)
+}
+
+/// Whether Spotify's player plays from a list that is not the plan's.
+fn foreign(context: &str, own: Option<&str>) -> bool {
+    let list = crate::ids::is_uri(context, &["album", "playlist", "artist", "show"]) || crate::ids::is_liked_uri(context);
+    list && own != Some(context)
+}
+
 impl Engine {
-    pub fn new(volume: u8, auth: Arc<Auth>, web: WebApi) -> Arc<Self> {
+    pub fn new(config: &Config, auth: Arc<Auth>, web: WebApi, library: Arc<crate::local::Library>) -> Arc<Self> {
+        let volume = config.player.initial_volume;
         let (events, _) = broadcast::channel(64);
         let engine = Arc::new(Self {
             web,
@@ -150,8 +311,16 @@ impl Engine {
             token_pending: std::sync::atomic::AtomicBool::new(false),
             audio: std::sync::Mutex::new(AudioSettings::default()),
             external: std::sync::Mutex::new(None),
-            local_queue: std::sync::Mutex::new((Vec::new(), 0)),
-            local_resume: std::sync::Mutex::new(None),
+            remote_name: Mutex::new(Default::default()),
+            library,
+            origin: format!("http://{}:{}", config.api.host, config.api.port),
+            plan: Mutex::new(None),
+            modes: Mutex::new(None),
+            modes_sent: Mutex::new(None),
+            queued: Mutex::new(Vec::new()),
+            turn: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            scripts: Mutex::new(Vec::new()),
         });
         tokio::spawn(Arc::clone(&engine).mirror_remote());
         engine
@@ -179,11 +348,27 @@ impl Engine {
     }
 
     pub async fn set_remote(&self, device: Option<String>) {
+        if device.is_some() {
+            self.drop_plan(false).await;
+        }
         let mut remote = self.remote.write().await;
         if *remote != device {
             *remote = device;
             *self.remote_state.write().await = None;
         }
+    }
+
+    pub fn name_followed(&self, device: &str, name: &str) {
+        if let Ok(mut known) = self.remote_name.lock() {
+            *known = (device.to_owned(), name.to_owned());
+        }
+    }
+
+    /// The name of the device that plays instead of this one, while it is
+    /// being followed.
+    pub async fn followed(&self) -> Option<String> {
+        let device = self.remote().await?;
+        self.remote_name.lock().ok().filter(|known| known.0 == device).map(|known| known.1.clone())
     }
 
     async fn remote(&self) -> Option<String> {
@@ -193,8 +378,8 @@ impl Engine {
     pub async fn current(&self) -> PlayerState {
         let Some(device) = self.remote().await else { return self.state().await };
         if let Some((at, state)) = self.remote_state.read().await.as_ref()
-            && at.elapsed() < Duration::from_millis(4500) {
-                return state.clone();
+            && let Some(state) = reckoned(state, at.elapsed()) {
+                return state;
             }
         let v = match self.web.get::<Value>("/me/player?additional_types=episode").await {
             Ok(v) => v,
@@ -398,6 +583,8 @@ impl Engine {
     }
 
     fn eval(&self, script: String) {
+        #[cfg(test)]
+        self.scripts.lock().unwrap().push(script.clone());
         if let Ok(player) = self.player.lock()
             && let Some(player) = player.as_ref() {
                 player.eval(script);
@@ -460,14 +647,45 @@ impl Engine {
                 "state" => {
                     self.settled();
                     let state = msg.get("state").cloned().unwrap_or(Value::Null);
-                    if self.external_plugin().is_some() {
+                    if let Some(external) = self.external.lock().ok().and_then(|e| e.clone()) {
                         let paused = state.get("paused").and_then(Value::as_bool).unwrap_or(true);
                         if paused {
                             continue;
                         }
+                        if external.plugin == LOCAL_PLAYER && external.since.elapsed() < LETTING_GO {
+                            self.call("pause", &[]);
+                            continue;
+                        }
+                        self.drop_plan(false).await;
                         self.stop_external().await;
                     }
-                    self.apply(&state).await;
+                    let repeat = self.repeats().await;
+                    match self.follow(&state, repeat) {
+                        Turn::Wait => {}
+                        Turn::Show => self.apply(&state).await,
+                        Turn::Leave => {
+                            self.drop_plan(false).await;
+                            self.apply(&state).await;
+                        }
+                        Turn::Next(turn) => self.advance_soon(turn),
+                    }
+                }
+                "turn" => {
+                    let uri = msg.get("uri").and_then(Value::as_str).unwrap_or_default();
+                    if self.external_plugin().is_none()
+                        && let Some(turn) = self.claim(uri) {
+                            self.advance_soon(turn);
+                        }
+                }
+                "key" => {
+                    let engine = Arc::clone(&self);
+                    let back = msg.get("event").and_then(Value::as_str) == Some("previous");
+                    tokio::spawn(async move {
+                        let result = if back { engine.prev().await } else { engine.next().await };
+                        if let Err(e) = result {
+                            tracing::warn!("media key: {e:#}");
+                        }
+                    });
                 }
                 "external" => {
                     if self.external_plugin().is_none() {
@@ -478,6 +696,12 @@ impl Engine {
                             let paused = msg.get("paused").and_then(Value::as_bool).unwrap_or(true);
                             let position = msg.get("position").and_then(Value::as_u64).unwrap_or(0) as u32;
                             let duration = msg.get("duration").and_then(Value::as_u64).unwrap_or(0) as u32;
+                            if !paused {
+                                self.planned(|active| {
+                                    active.starting = None;
+                                    active.failures = 0;
+                                });
+                            }
                             self.update(|s| {
                                 s.is_playing = !paused;
                                 s.position_ms = position;
@@ -490,7 +714,11 @@ impl Engine {
                         }
                         event @ ("ended" | "next" | "previous" | "error") => {
                             let message = msg.get("message").and_then(Value::as_str).unwrap_or_default().chars().take(200).collect();
-                            self.external_event(event, message).await;
+                            if self.external_plugin().as_deref() == Some(LOCAL_PLAYER) {
+                                self.local_event(event, message);
+                            } else {
+                                self.external_event(event, message).await;
+                            }
                         }
                         _ => {}
                     }
@@ -606,17 +834,38 @@ impl Engine {
         if !paused {
             self.set_remote(None).await;
         }
+        // Spotify's player plays a run of a plan, not the list the listener
+        // sees, and with its own shuffle and repeat off.
+        let planned = self.planned(|active| active.plan.context.clone());
+        let kept = self.kept_modes();
+        if !paused {
+            self.correct_modes(shuffle, repeat).await;
+        }
+        let plan_plays = planned.is_some();
         self.update(|s| {
             if track.is_some() {
                 s.track = track;
-                s.context = context;
+                s.context = planned.unwrap_or(context);
             }
             s.is_playing = !paused;
             s.position_ms = position;
-            s.shuffle = shuffle;
-            s.repeat = repeat.into();
+            if plan_plays {
+                return;
+            }
+            (s.shuffle, s.repeat) = kept.unwrap_or_else(|| (shuffle, repeat.into()));
         })
         .await;
+    }
+
+    fn kept_modes(&self) -> Option<(bool, String)> {
+        self.modes.lock().ok().and_then(|modes| modes.clone())
+    }
+
+    /// The listener chose anew, so there is nothing to give back.
+    fn forget_modes(&self) {
+        if let Ok(mut modes) = self.modes.lock() {
+            *modes = None;
+        }
     }
 
     async fn update(&self, f: impl FnOnce(&mut PlayerState)) {
@@ -684,63 +933,336 @@ impl Engine {
         self.external.lock().ok().and_then(|e| e.as_ref().map(|e| e.plugin.clone()))
     }
 
-    pub async fn play_local(&self, queue: Vec<ExternalTrack>, index: usize, resume: Option<(Option<String>, Vec<String>)>) -> anyhow::Result<()> {
-        let Some(track) = queue.get(index).cloned() else { anyhow::bail!("nothing to play") };
-        if let Ok(mut q) = self.local_queue.lock() {
-            *q = (queue, index);
-        }
-        if let Ok(mut r) = self.local_resume.lock() {
-            *r = resume;
-        }
-        self.load_external(LOCAL_PLAYER, track).await
+    fn planned<T>(&self, f: impl FnOnce(&mut Active) -> T) -> Option<T> {
+        self.plan.lock().ok().and_then(|mut plan| plan.as_mut().map(f))
     }
 
-    async fn step_local(&self, delta: i64) -> bool {
-        let next = self.local_queue.lock().ok().and_then(|mut q| {
-            let target = q.1 as i64 + delta;
-            if target < 0 || target as usize >= q.0.len() {
+    async fn repeats(&self) -> bool {
+        self.state.read().await.repeat == "context"
+    }
+
+    /// Whether another device plays, which gets a list as Spotify has it.
+    pub async fn follows_other_device(&self) -> bool {
+        self.remote().await.is_some()
+    }
+
+    /// Whether songs are to be mixed now: what a new plan starts with.
+    pub async fn shuffles(&self) -> bool {
+        self.state.read().await.shuffle
+    }
+
+    /// Plays a list that holds local files. With `strict` the song it starts
+    /// at was chosen, so nothing else plays when that one cannot.
+    pub async fn play_plan(&self, plan: Plan, strict: bool) -> anyhow::Result<()> {
+        let _turn = self.turn.lock().await;
+        if let Ok(mut slot) = self.plan.lock() {
+            let turns = slot.as_ref().map_or(0, |active| active.turns);
+            let before = slot.take().and_then(|active| active.heard).map(|heard| heard.uri).unwrap_or_default();
+            *slot = Some(Active { plan, turns, starting: None, watched: None, heard: None, before, copy: None, failures: 0 });
+        }
+        if let Ok(mut queued) = self.queued.lock() {
+            queued.clear();
+        }
+        self.take_staged();
+        self.forget_modes();
+        self.eval("rustify.planned = true".into());
+        self.start_planned(strict).await
+    }
+
+    /// Starts the song the plan is at, or the next one that can start.
+    async fn start_planned(&self, strict: bool) -> anyhow::Result<()> {
+        loop {
+            let Some((start, context)) = self.planned(|active| {
+                active.turns += 1;
+                active.starting = Some(Instant::now());
+                active.watched = None;
+                if let Some(heard) = active.heard.take() {
+                    active.before = heard.uri;
+                }
+                (active.plan.start(), active.plan.context.clone())
+            }) else {
+                return Ok(());
+            };
+            self.watch(None);
+            let songs = matches!(start, Start::Songs(_));
+            let result = match start {
+                Start::File(uri) => match self.library.present(&uri) {
+                    Some(track) => self.load_external(LOCAL_PLAYER, self.file(track, uri), context).await,
+                    None => Err(anyhow!("this file isn't on this computer")),
+                },
+                Start::Songs(uris) => self.play_songs(uris).await,
+            };
+            let Err(e) = result else { return Ok(()) };
+            if strict {
+                self.drop_plan(true).await;
+                return Err(e);
+            }
+            tracing::warn!("skipping a song of a mixed list: {e:#}");
+            if !self.step_over(songs).await {
+                self.rest_planned().await;
+                return Err(e);
+            }
+        }
+    }
+
+    /// Goes past a song that did not play. When Spotify refuses its songs, a
+    /// used-up quota say, the local files still play.
+    async fn step_over(&self, songs: bool) -> bool {
+        let (repeat, shuffled) = (self.repeats().await, self.shuffles().await);
+        self.planned(|active| {
+            active.failures += 1;
+            active.failures <= active.plan.len().min(MAX_FAILURES) && if songs { active.plan.skip_to_file(repeat, shuffled) } else { active.plan.step(repeat, shuffled) }
+        })
+        .unwrap_or(false)
+    }
+
+    async fn play_songs(&self, uris: Vec<String>) -> anyhow::Result<()> {
+        let device = self.require_device().await?;
+        self.hush();
+        self.update(|s| s.is_playing = true).await;
+        self.begin("load");
+        // Names the first song: with shuffle still on it would be any.
+        let body = json!({ "uris": uris, "offset": { "position": 0 } });
+        self.web.put(&format!("/me/player/play?device_id={device}"), Some(body)).await
+    }
+
+    fn file(&self, track: crate::local::LocalTrack, uri: String) -> ExternalTrack {
+        ExternalTrack {
+            url: format!("/local/stream/{}", track.token),
+            image: track.art_path().map(|path| format!("{}{path}", self.origin)).unwrap_or_default(),
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            id: uri,
+            start_ms: 0,
+        }
+    }
+
+    /// The plan stays where it is, for Play and Previous.
+    async fn rest_planned(&self) {
+        self.planned(|active| active.starting = None);
+        self.watch(None);
+        self.update(|s| s.is_playing = false).await;
+    }
+
+    /// Ends the plan. With `keep_modes` its shuffle and repeat go on in what
+    /// Spotify's player plays next.
+    async fn drop_plan(&self, keep_modes: bool) {
+        if self.plan.lock().ok().and_then(|mut plan| plan.take()).is_none() {
+            return;
+        }
+        self.eval("rustify.planned = false; rustify.watch(null)".into());
+        if let Ok(mut queued) = self.queued.lock() {
+            queued.clear();
+        }
+        if keep_modes {
+            let state = self.state.read().await;
+            if let Ok(mut modes) = self.modes.lock() {
+                *modes = Some((state.shuffle, state.repeat.clone()));
+            }
+        }
+    }
+
+    /// Has the page say when `uri` is about to end, so that the next song
+    /// starts then, before Spotify's player goes on to one of its own.
+    fn watch(&self, uri: Option<String>) {
+        self.eval(format!("rustify.watch({})", json!(uri)));
+    }
+
+    /// Follows Spotify's player through its run of the plan.
+    fn follow(&self, state: &Value, repeat: bool) -> Turn {
+        let mut queued = self.queued.lock().map(|q| q.clone()).unwrap_or_default();
+        let before = queued.len();
+        let followed = self.planned(|active| {
+            let was = active.watched.clone();
+            let turn = active.follow(state, repeat, &mut queued);
+            (turn, (active.watched != was).then(|| active.watched.clone()))
+        });
+        if queued.len() != before
+            && let Ok(mut q) = self.queued.lock() {
+                *q = queued;
+            }
+        let Some((turn, watch)) = followed else { return Turn::Show };
+        if let Some(uri) = watch {
+            self.watch(uri);
+        }
+        turn
+    }
+
+    /// Takes the turn after the watched song, once.
+    fn claim(&self, uri: &str) -> Option<u64> {
+        self.planned(|active| (active.starting.is_none() && active.watched.as_deref() == Some(uri)).then(|| active.claim())).flatten()
+    }
+
+    fn advance_soon(self: &Arc<Self>, turn: u64) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let _turn = engine.turn.lock().await;
+            if engine.planned(|active| active.turns) != Some(turn) {
+                return;
+            }
+            let (repeat, shuffled) = (engine.repeats().await, engine.shuffles().await);
+            if engine.planned(|active| active.plan.step(repeat, shuffled)) != Some(true) {
+                engine.rest_planned().await;
+            } else if let Err(e) = engine.start_planned(false).await {
+                tracing::warn!("the mixed list stopped: {e:#}");
+            }
+        });
+    }
+
+    /// Sets Spotify's shuffle and repeat to what the plan needs, or back to
+    /// the listener's own after it.
+    async fn correct_modes(&self, shuffle: bool, repeat: &str) {
+        let track = self.state.read().await.repeat == "track";
+        let planned = self.planned(|_| (false, if track { "track" } else { "off" }.to_owned()));
+        let Some(wanted) = planned.clone().or(self.kept_modes()) else { return };
+        if wanted.0 == shuffle && wanted.1 == repeat {
+            if planned.is_none() {
+                self.forget_modes();
+            }
+            return;
+        }
+        let due = self.modes_sent.lock().is_ok_and(|mut sent| {
+            let due = sent.is_none_or(|at| at.elapsed() >= MODES_SPACING);
+            if due {
+                *sent = Some(Instant::now());
+            }
+            due
+        });
+        if due && let Some(device) = self.device().await {
+            let (web, change) = (self.web.clone(), (wanted.0 != shuffle, wanted.1 != repeat));
+            tokio::spawn(async move {
+                if change.0 {
+                    let _ = web.put(&format!("/me/player/shuffle?state={}&device_id={device}", wanted.0), None).await.inspect_err(|e| tracing::warn!("shuffle: {e:#}"));
+                }
+                if change.1 {
+                    let _ = web.put(&format!("/me/player/repeat?state={}&device_id={device}", wanted.1), None).await.inspect_err(|e| tracing::warn!("repeat: {e:#}"));
+                }
+            });
+        }
+    }
+
+    /// Next and Previous within a plan. `None` when Spotify's player has the
+    /// song to go to.
+    async fn skip_planned(&self, forward: bool) -> Option<anyhow::Result<()>> {
+        self.planned(|_| ())?;
+        let _turn = self.turn.lock().await;
+        let (repeat, shuffled) = (self.repeats().await, self.shuffles().await);
+        let position = u64::from(self.state.read().await.position_ms);
+        let queue_waits = self.queued.lock().is_ok_and(|q| !q.is_empty());
+        enum Skip {
+            Player,
+            Restart,
+            Start,
+            Stay,
+        }
+        let skip = self.planned(|active| {
+            let own = active.plan.current().is_local() || active.starting.is_some();
+            if forward {
+                if !own && (!active.plan.ends_run() || queue_waits || !active.plan.more(repeat)) {
+                    return Skip::Player;
+                }
+                return if active.plan.step(repeat, shuffled) { Skip::Start } else { Skip::Stay };
+            }
+            let position = if active.starting.is_some() { 0 } else { active.heard.as_ref().map_or(position, Playing::position_now) };
+            if position > 3000 {
+                Skip::Restart
+            } else if !own && !active.plan.starts_run() {
+                Skip::Player
+            } else if active.plan.back() {
+                Skip::Start
+            } else {
+                Skip::Restart
+            }
+        })?;
+        match skip {
+            Skip::Player => None,
+            Skip::Stay => Some(Ok(())),
+            Skip::Restart => Some(self.seek(0).await),
+            Skip::Start => Some(self.start_planned(false).await),
+        }
+    }
+
+    /// Plays on from a song in the queue shown for the plan. False when
+    /// `uris` are not the plan's.
+    pub async fn jump(&self, uris: &[String]) -> Option<anyhow::Result<()>> {
+        let _turn = self.turn.lock().await;
+        if self.planned(|active| active.plan.jump(uris)) != Some(true) {
+            return None;
+        }
+        Some(self.start_planned(true).await)
+    }
+
+    /// The song playing and the ones after it, while a plan plays.
+    pub fn upcoming(&self, count: usize) -> Option<(String, Vec<String>)> {
+        let queued = self.queued.lock().map(|q| q.clone()).unwrap_or_default();
+        self.planned(|active| {
+            let next = active.plan.upcoming().map(|item| item.uri.clone());
+            (active.plan.current().uri.clone(), queued.into_iter().chain(next).take(count).collect())
+        })
+    }
+
+    /// Notes songs that went to Spotify's own queue, which plays them before
+    /// it comes to the end of its run.
+    pub async fn note_queued(&self, uris: &[String]) {
+        if self.planned(|_| ()).is_none() {
+            return;
+        }
+        if let Ok(mut queued) = self.queued.lock() {
+            queued.extend(uris.iter().cloned());
+        }
+        self.watch_again().await;
+    }
+
+    /// The end of the run moved: shuffle, repeat or the queue changed.
+    async fn watch_again(&self) {
+        let repeat = self.repeats().await;
+        let queue_waits = self.queued.lock().is_ok_and(|q| !q.is_empty());
+        let changed = self.planned(|active| {
+            if active.starting.is_some() || active.plan.current().is_local() {
                 return None;
             }
-            q.1 = target as usize;
-            q.0.get(q.1).cloned()
+            let was = active.watched.clone();
+            active.watch_end(repeat, queue_waits);
+            (active.watched != was).then(|| active.watched.clone())
         });
-        match next {
-            Some(track) => {
-                let _ = self.load_external(LOCAL_PLAYER, track).await;
-                true
-            }
-            None => false,
+        if let Some(Some(uri)) = changed {
+            self.watch(uri);
         }
+    }
+
+    fn local_event(self: &Arc<Self>, event: &str, message: String) {
+        let engine = Arc::clone(self);
+        let event = event.to_owned();
+        tokio::spawn(async move {
+            let result = match event.as_str() {
+                "next" => engine.next().await,
+                "previous" => engine.prev().await,
+                "ended" if engine.state.read().await.repeat == "track" => {
+                    let _turn = engine.turn.lock().await;
+                    engine.start_planned(false).await
+                }
+                _ => {
+                    if event == "error" {
+                        tracing::warn!("local file: {message}");
+                        if engine.planned(|active| { active.failures += 1; active.failures > active.plan.len().min(MAX_FAILURES) }) == Some(true) {
+                            return engine.rest_planned().await;
+                        }
+                    }
+                    if let Some(turn) = engine.planned(Active::claim) {
+                        engine.advance_soon(turn);
+                    }
+                    Ok(())
+                }
+            };
+            if let Err(e) = result {
+                tracing::warn!("local file {event}: {e:#}");
+            }
+        });
     }
 
     async fn external_event(&self, event: &str, message: String) {
         if self.external_plugin().as_deref() == Some(LOCAL_PLAYER) {
-            match event {
-                "ended" | "next" => {
-                    if self.step_local(1).await {
-                        return;
-                    }
-                    let resume = self.local_resume.lock().ok().and_then(|mut r| r.take());
-                    let resumed = match resume {
-                        Some((context, uris)) => {
-                            let first = uris.first().cloned();
-                            let request = if context.is_some() { self.play(context, Vec::new(), first, false).await } else { self.play(None, uris, None, false).await };
-                            request.inspect_err(|e| tracing::warn!("continue after local file: {e:#}")).is_ok()
-                        }
-                        None => false,
-                    };
-                    if !resumed && event == "ended" {
-                        self.update(|s| s.is_playing = false).await;
-                    }
-                }
-                "previous" => {
-                    let position = self.state.read().await.position_ms;
-                    if position > 3000 || !self.step_local(-1).await {
-                        self.eval("rustifyExternal.seek(0)".into());
-                    }
-                }
-                _ => tracing::warn!("local file: {message}"),
-            }
             return;
         }
         let Some((plugin, seq)) = self.external.lock().ok().and_then(|mut e| {
@@ -754,11 +1276,16 @@ impl Engine {
         self.update(|s| s.plugin_audio = Some(audio)).await;
     }
 
-    pub async fn load_external(&self, plugin: &str, track: ExternalTrack) -> anyhow::Result<()> {
+    pub async fn load_plugin(&self, plugin: &str, track: ExternalTrack) -> anyhow::Result<()> {
+        self.drop_plan(true).await;
+        self.load_external(plugin, track, None).await
+    }
+
+    async fn load_external(&self, plugin: &str, track: ExternalTrack, context: Option<String>) -> anyhow::Result<()> {
         let same = self.external_plugin().as_deref() == Some(plugin);
         if let Ok(mut e) = self.external.lock() {
             let seq = e.as_ref().filter(|_| same).map(|e| e.seq).unwrap_or(0);
-            *e = Some(External { plugin: plugin.to_owned(), seq });
+            *e = Some(External { plugin: plugin.to_owned(), seq, since: Instant::now() });
         }
         let volume = self.state.read().await.volume;
         let gain = self.audio.lock().map(|a| a.gain(volume)).unwrap_or(volume as f32 / 100.0).min(1.0);
@@ -777,7 +1304,7 @@ impl Engine {
         };
         self.update(|s| {
             s.track = Some(playing);
-            s.context = None;
+            s.context = context;
             s.is_playing = true;
             s.position_ms = track.start_ms;
         })
@@ -802,6 +1329,13 @@ impl Engine {
         Ok(())
     }
 
+    /// Stops the page's own audio for a song that starts at once.
+    fn hush(&self) {
+        if self.external.lock().ok().and_then(|mut e| e.take()).is_some() {
+            self.eval("rustifyExternal.stop()".into());
+        }
+    }
+
     pub async fn stop_external(&self) {
         let was = self.external.lock().ok().and_then(|mut e| e.take());
         if was.is_some() {
@@ -815,6 +1349,14 @@ impl Engine {
     }
 
     pub async fn play(&self, context_uri: Option<String>, uris: Vec<String>, offset: Option<String>, radio: bool) -> anyhow::Result<()> {
+        if context_uri.is_none() && uris.is_empty() && self.external_plugin().is_some() {
+            self.eval("rustifyExternal.play()".into());
+            return Ok(());
+        }
+        let _turn = if context_uri.is_some() || !uris.is_empty() { Some(self.turn.lock().await) } else { None };
+        if _turn.is_some() {
+            self.drop_plan(true).await;
+        }
         self.stop_external().await;
         let device = self.require_device().await?;
         let body = match context_uri {
@@ -851,6 +1393,10 @@ impl Engine {
             return result;
         }
         self.begin("load");
+        if self.kept_modes().is_some_and(|(shuffle, _)| shuffle) {
+            // On before the list starts, or it would start at its first song.
+            let _ = self.web.put(&format!("/me/player/shuffle?state=true&device_id={device}"), None).await;
+        }
         self.web.put(&format!("/me/player/play?device_id={device}"), Some(body)).await
     }
 
@@ -902,6 +1448,9 @@ impl Engine {
     }
 
     pub async fn next(&self) -> anyhow::Result<()> {
+        if let Some(result) = self.skip_planned(true).await {
+            return result;
+        }
         if self.external_plugin().is_some() {
             self.external_event("next", String::new()).await;
             return Ok(());
@@ -915,6 +1464,9 @@ impl Engine {
     }
 
     pub async fn prev(&self) -> anyhow::Result<()> {
+        if let Some(result) = self.skip_planned(false).await {
+            return result;
+        }
         if self.external_plugin().is_some() {
             self.external_event("previous", String::new()).await;
             return Ok(());
@@ -962,6 +1514,12 @@ impl Engine {
     }
 
     pub async fn shuffle(&self, on: bool) -> anyhow::Result<()> {
+        if self.planned(|active| active.plan.shuffle(on)).is_some() {
+            self.update(|s| s.shuffle = on).await;
+            self.watch_again().await;
+            return Ok(());
+        }
+        self.forget_modes();
         if let Some(result) = self.remote_command("PUT", &format!("/me/player/shuffle?state={on}"), None).await {
             return result;
         }
@@ -976,6 +1534,19 @@ impl Engine {
             "context" | "track" => mode,
             _ => "off",
         };
+        let streams = self.planned(|active| !active.plan.current().is_local());
+        if let Some(streams) = streams {
+            let was = self.state.read().await.repeat.clone();
+            self.update(|s| s.repeat = mode.into()).await;
+            self.watch_again().await;
+            if streams && (mode == "track") != (was == "track") {
+                let device = self.require_device().await?;
+                let own = if mode == "track" { "track" } else { "off" };
+                return self.web.put(&format!("/me/player/repeat?state={own}&device_id={device}"), None).await;
+            }
+            return Ok(());
+        }
+        self.forget_modes();
         if let Some(result) = self.remote_command("PUT", &format!("/me/player/repeat?state={mode}"), None).await {
             return result;
         }
@@ -1041,5 +1612,355 @@ fn now_playing(track: &Value) -> NowPlaying {
         image_large: large,
         duration_ms: track.get("duration").or_else(|| track.get("duration_ms")).and_then(Value::as_u64).unwrap_or(0) as u32,
         explicit: track.get("explicit").and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{local::Library, plan::Item};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const FILE: &str = "spotify:local:Artist:Album:Song:200";
+    const OTHER_FILE: &str = "spotify:local:Artist:Album:Other:100";
+
+    /// The engine with a Spotify that notes what it is asked, and with a
+    /// page whose messages the test sends.
+    struct Stage {
+        engine: Arc<Engine>,
+        page: mpsc::UnboundedSender<String>,
+        asked: Arc<Mutex<Vec<String>>>,
+        refuses: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Stage {
+        async fn new() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let refuses = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (notes, refusing) = (asked.clone(), refuses.clone());
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let (notes, refusing) = (notes.clone(), refusing.clone());
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        let mut part = [0u8; 4096];
+                        loop {
+                            let n = socket.read(&mut part).await.unwrap_or(0);
+                            raw.extend_from_slice(&part[..n]);
+                            let text = String::from_utf8_lossy(&raw).into_owned();
+                            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                                if n == 0 { return } else { continue }
+                            };
+                            let length: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0);
+                            if body.len() < length && n > 0 {
+                                continue;
+                            }
+                            let line = head.lines().next().unwrap_or_default().trim_end_matches(" HTTP/1.1").replace("&device_id=here", "").replace("?device_id=here", "");
+                            let songs = serde_json::from_str::<Value>(body).ok().and_then(|v| Some(v.get("uris")?.as_array()?.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))).unwrap_or_default();
+                            notes.lock().unwrap().push(format!("{line} {songs}").trim().to_owned());
+                            let status = if refusing.load(std::sync::atomic::Ordering::SeqCst) { "500 No" } else { "204 OK" };
+                            let _ = socket.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await;
+                            return;
+                        }
+                    });
+                }
+            });
+            let config: Config = serde_json::from_value(json!({
+                "api": { "host": "127.0.0.1", "port": 1 },
+                "spotify": { "client_id": "test", "redirect_uri": "", "scopes": [] },
+                "player": { "device_name": "Rustify", "initial_volume": 70 },
+            }))
+            .unwrap();
+            let auth = Arc::new(Auth::for_test(&["token"]));
+            let engine = Engine::new(&config, auth.clone(), WebApi::at(auth, &base), Arc::new(Library::of(&[FILE, OTHER_FILE])));
+            *engine.device.write().await = Some("here".into());
+            let (page, messages) = mpsc::unbounded_channel();
+            tokio::spawn(Arc::clone(&engine).listen(messages));
+            Self { engine, page, asked, refuses }
+        }
+
+        async fn play(&self, uris: &[&str], start: Option<usize>) {
+            let list = uris.iter().map(|uri| Item::new(*uri, "")).collect();
+            let plan = Plan::new(list, start, self.engine.shuffles().await, None).unwrap();
+            self.engine.play_plan(plan, start.is_some()).await.unwrap();
+        }
+
+        async fn say(&self, message: Value) {
+            self.page.send(message.to_string()).unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+
+        /// Spotify's player says what it plays, at `position` of 200 s.
+        async fn hear(&self, uri: &str, position: u64) {
+            self.hear_with(uri, position, json!({})).await;
+        }
+
+        async fn hear_with(&self, uri: &str, position: u64, more: Value) {
+            let mut state = json!({
+                "paused": false, "position": position, "shuffle": false, "repeat": 0, "context": null, "left": 2,
+                "track": { "id": uri, "uri": uri, "linked": "", "name": "", "duration": 200_000, "artists": [], "album": null },
+            });
+            for (key, value) in more.as_object().unwrap() {
+                state[key] = value.clone();
+            }
+            self.say(json!({ "type": "state", "state": state })).await;
+        }
+
+        async fn file(&self, event: &str) {
+            self.say(json!({ "type": "external", "event": event, "paused": event != "state", "position": 100, "duration": 200_000 })).await;
+        }
+
+        /// What Spotify was asked since the last look.
+        fn asked(&self) -> Vec<String> {
+            std::mem::take(&mut *self.asked.lock().unwrap())
+        }
+
+        /// What the page was told since the last look.
+        fn told(&self) -> String {
+            std::mem::take(&mut *self.engine.scripts.lock().unwrap()).join("\n")
+        }
+
+        fn plays_file(&self, title: &str) -> bool {
+            let told = self.told();
+            told.contains("rustifyExternal.load(") && told.contains(&format!("\"title\":\"{title}\""))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mixed_list_goes_from_songs_to_the_file_and_on() {
+        let stage = Stage::new().await;
+        stage.play(&["a", "b", FILE, "c"], Some(0)).await;
+        assert_eq!(stage.asked(), ["PUT /me/player/play a b"]);
+        // The player still speaks of the song from before.
+        stage.hear("old", 90_000).await;
+        assert!(stage.engine.state().await.track.is_none());
+        stage.hear("a", 100).await;
+        assert_eq!(stage.engine.state().await.track.unwrap().uri, "a");
+        assert!(!stage.told().contains("watch(\"a\")"), "b is still to come");
+        stage.hear_with("b", 100, json!({ "left": 0 })).await;
+        assert!(stage.told().contains("rustify.watch(\"b\")"));
+        stage.say(json!({ "type": "turn", "uri": "b" })).await;
+        assert!(stage.plays_file("Song"));
+        assert!(stage.asked().is_empty(), "the file costs no request");
+        // A second report of the same end changes nothing.
+        stage.say(json!({ "type": "turn", "uri": "b" })).await;
+        stage.file("state").await;
+        let state = stage.engine.state().await;
+        assert!(state.is_playing && state.track.unwrap().uri.ends_with(FILE));
+        stage.file("ended").await;
+        assert_eq!(stage.asked(), ["PUT /me/player/play c"]);
+        stage.hear("c", 100).await;
+        assert!(!stage.told().contains("watch(\"c\")"), "nothing comes after it");
+        assert_eq!(stage.engine.upcoming(5).unwrap(), ("c".into(), Vec::new()));
+    }
+
+    /// The page was late: the player is past the end of its run already.
+    #[tokio::test]
+    async fn the_file_plays_even_when_the_end_of_the_song_was_missed() {
+        for (uri, position, paused) in [("autoplayed", 500, false), ("a", 0, true)] {
+            let stage = Stage::new().await;
+            stage.play(&["a", FILE], Some(0)).await;
+            stage.hear("a", 199_000).await;
+            stage.told();
+            stage.hear_with(uri, position, json!({ "paused": paused })).await;
+            assert!(stage.plays_file("Song"), "{uri}");
+        }
+        // Paused by the listener near nothing: it stays.
+        let stage = Stage::new().await;
+        stage.play(&["a", FILE], Some(0)).await;
+        stage.hear("a", 50_000).await;
+        stage.hear_with("a", 50_100, json!({ "paused": true })).await;
+        stage.hear_with("a", 0, json!({ "paused": true })).await;
+        assert!(!stage.plays_file("Song"));
+        assert!(!stage.engine.state().await.is_playing);
+    }
+
+    #[tokio::test]
+    async fn shuffle_and_repeat_are_the_plans_and_not_the_players() {
+        let stage = Stage::new().await;
+        stage.play(&["a", "b", "c", FILE], Some(1)).await;
+        stage.hear("b", 100).await;
+        stage.asked();
+        stage.told();
+        stage.engine.shuffle(true).await.unwrap();
+        assert!(stage.asked().is_empty());
+        assert!(stage.told().contains("rustify.watch(\"b\")"), "the new order starts after this song");
+        assert_eq!(stage.engine.upcoming(9).unwrap().1.len(), 3);
+        stage.engine.repeat("context").await.unwrap();
+        let state = stage.engine.state().await;
+        assert!(state.shuffle && state.repeat == "context");
+        // The player's own were on: they would mix up and repeat the run.
+        stage.hear_with("b", 5_000, json!({ "shuffle": true, "repeat": 1 })).await;
+        let mut asked = stage.asked();
+        asked.sort();
+        assert_eq!(asked, ["PUT /me/player/repeat?state=off", "PUT /me/player/shuffle?state=false"]);
+        let state = stage.engine.state().await;
+        assert!(state.shuffle && state.repeat == "context", "the listener's stay shown");
+        // Another list gets them back.
+        stage.engine.play(Some("spotify:playlist:x".into()), Vec::new(), None, false).await.unwrap();
+        assert_eq!(stage.asked(), ["PUT /me/player/shuffle?state=true", "PUT /me/player/play"]);
+        assert!(stage.engine.upcoming(1).is_none());
+        *stage.engine.modes_sent.lock().unwrap() = None;
+        stage.hear_with("x", 100, json!({ "shuffle": true })).await;
+        assert_eq!(stage.asked(), ["PUT /me/player/repeat?state=context"]);
+        stage.hear_with("x", 200, json!({ "shuffle": true, "repeat": 1 })).await;
+        stage.hear_with("x", 300, json!({ "shuffle": false, "repeat": 0 })).await;
+        assert!(!stage.engine.state().await.shuffle, "turned off elsewhere since");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_list_starts_over_after_its_last_file() {
+        let stage = Stage::new().await;
+        stage.engine.state.write().await.repeat = "context".into();
+        stage.play(&["a", FILE], Some(1)).await;
+        assert!(stage.plays_file("Song"));
+        stage.file("state").await;
+        stage.file("ended").await;
+        assert_eq!(stage.asked(), ["PUT /me/player/play a"]);
+        stage.hear("a", 10).await;
+        assert!(stage.told().contains("rustify.watch(\"a\")"));
+        // One song over and over, on whichever player it is.
+        stage.engine.repeat("track").await.unwrap();
+        assert_eq!(stage.asked(), ["PUT /me/player/repeat?state=track"]);
+        stage.engine.next().await.unwrap();
+        assert!(stage.plays_file("Song"));
+        stage.file("state").await;
+        stage.file("ended").await;
+        assert!(stage.plays_file("Song"));
+        // Without repeat the list ends here.
+        stage.engine.repeat("off").await.unwrap();
+        stage.file("state").await;
+        stage.file("ended").await;
+        assert!(!stage.plays_file("Song") && !stage.engine.state().await.is_playing);
+    }
+
+    #[tokio::test]
+    async fn next_and_previous_cross_from_one_player_to_the_other() {
+        let stage = Stage::new().await;
+        stage.play(&["a", "b", FILE, "c"], Some(0)).await;
+        stage.hear("a", 100).await;
+        stage.told();
+        stage.engine.next().await.unwrap();
+        assert!(stage.told().contains("rustify.call(\"nextTrack\")"), "the player has b");
+        stage.hear("b", 100).await;
+        stage.engine.next().await.unwrap();
+        assert!(stage.plays_file("Song"));
+        stage.asked();
+        stage.engine.prev().await.unwrap();
+        assert_eq!(stage.asked(), ["PUT /me/player/play b"]);
+        stage.hear("b", 100).await;
+        stage.engine.next().await.unwrap();
+        stage.engine.next().await.unwrap();
+        assert_eq!(stage.asked(), ["PUT /me/player/play c"]);
+        stage.hear("c", 60_000).await;
+        stage.told();
+        stage.engine.prev().await.unwrap();
+        assert!(stage.told().contains("\"seek\",0"), "far into a song Previous restarts it");
+    }
+
+    /// A used-up quota refuses every song of Spotify's.
+    #[tokio::test]
+    async fn local_files_go_on_when_spotify_refuses() {
+        let stage = Stage::new().await;
+        stage.play(&[FILE, "a", "b", OTHER_FILE, "c"], Some(0)).await;
+        stage.refuses.store(true, std::sync::atomic::Ordering::SeqCst);
+        stage.file("state").await;
+        stage.told();
+        stage.file("ended").await;
+        assert!(stage.plays_file("Other"));
+        stage.file("state").await;
+        stage.file("ended").await;
+        assert!(!stage.engine.state().await.is_playing, "nothing is left that plays");
+        // A song chosen by hand says so instead of playing another.
+        let list = ["a", FILE].iter().map(|uri| Item::new(*uri, "")).collect();
+        let plan = Plan::new(list, Some(0), false, None).unwrap();
+        assert!(stage.engine.play_plan(plan, true).await.is_err());
+        assert!(!stage.plays_file("Song"));
+    }
+
+    #[test]
+    fn another_device_is_asked_now_and_then() {
+        let track = NowPlaying { duration_ms: 100_000, ..now_playing(&json!({})) };
+        let state = |position_ms, is_playing| PlayerState { position_ms, is_playing, track: Some(track.clone()), ..Default::default() };
+        let after = |state: PlayerState, seconds| reckoned(&state, Duration::from_secs(seconds)).map(|state| state.position_ms);
+        assert_eq!(after(state(10_000, true), 5), Some(15_000));
+        assert_eq!(after(state(10_000, false), 5), Some(10_000));
+        assert_eq!(after(state(10_000, true), 15), None);
+        assert_eq!(after(state(96_000, true), 5), None, "its next song plays by now");
+    }
+
+    #[tokio::test]
+    async fn a_followed_device_is_known_by_name() {
+        let stage = Stage::new().await;
+        stage.engine.name_followed("phone", "My phone");
+        assert_eq!(stage.engine.followed().await, None);
+        stage.engine.set_remote(Some("phone".into())).await;
+        assert_eq!(stage.engine.followed().await.as_deref(), Some("My phone"));
+        stage.engine.set_remote(Some("tv".into())).await;
+        assert_eq!(stage.engine.followed().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_gone_is_passed_over() {
+        let stage = Stage::new().await;
+        stage.play(&["a", "spotify:local:::Gone:1", "b"], Some(0)).await;
+        stage.hear("a", 100).await;
+        stage.asked();
+        stage.say(json!({ "type": "turn", "uri": "a" })).await;
+        assert_eq!(stage.asked(), ["PUT /me/player/play b"]);
+    }
+
+    #[tokio::test]
+    async fn the_player_lets_go_and_a_phone_can_take_over() {
+        let stage = Stage::new().await;
+        stage.play(&["a", FILE, "b"], Some(0)).await;
+        stage.hear("a", 100).await;
+        stage.say(json!({ "type": "turn", "uri": "a" })).await;
+        stage.told();
+        stage.hear("a", 199_900).await;
+        let told = stage.told();
+        assert!(told.contains("rustify.call(\"pause\")") && !told.contains("rustifyExternal.stop"), "{told}");
+        stage.engine.external.lock().unwrap().as_mut().unwrap().since -= LETTING_GO;
+        stage.hear_with("z", 10, json!({ "context": "spotify:album:other" })).await;
+        assert!(stage.told().contains("rustifyExternal.stop"));
+        assert!(stage.engine.upcoming(1).is_none());
+
+        stage.play(&["a", "b", FILE], Some(0)).await;
+        stage.hear("a", 100).await;
+        stage.hear_with("z", 10, json!({ "context": "spotify:album:other" })).await;
+        assert!(stage.engine.upcoming(1).is_none());
+        assert_eq!(stage.engine.state().await.track.unwrap().uri, "z");
+    }
+
+    #[tokio::test]
+    async fn songs_queued_by_hand_play_before_the_file() {
+        let stage = Stage::new().await;
+        stage.play(&["a", FILE], Some(0)).await;
+        stage.hear("a", 100).await;
+        assert!(stage.told().contains("rustify.watch(\"a\")"));
+        stage.engine.note_queued(&["q".into()]).await;
+        assert!(stage.told().contains("rustify.watch(null)"));
+        assert_eq!(stage.engine.upcoming(5).unwrap().1, ["q", FILE]);
+        stage.hear("q", 100).await;
+        assert!(stage.told().contains("rustify.watch(\"q\")"));
+        stage.say(json!({ "type": "turn", "uri": "q" })).await;
+        assert!(stage.plays_file("Song"));
+    }
+
+    /// Spotify plays the copy of a song that is licensed where one lives, and
+    /// need not say which song it is for.
+    #[tokio::test]
+    async fn a_copy_of_the_song_counts_as_it() {
+        let stage = Stage::new().await;
+        stage.play(&["a", FILE], Some(0)).await;
+        stage.hear("copy", 100).await;
+        assert!(stage.engine.state().await.track.is_none(), "it may be the song from before");
+        stage.engine.planned(|active| active.starting = active.starting.map(|at| at - COPY_GRACE)).unwrap();
+        stage.hear("copy", 1_700).await;
+        assert!(stage.told().contains("rustify.watch(\"copy\")"));
+        stage.say(json!({ "type": "turn", "uri": "copy" })).await;
+        assert!(stage.plays_file("Song"));
     }
 }

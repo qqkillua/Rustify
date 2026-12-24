@@ -510,6 +510,18 @@ pub async fn playlist_change(session: &Session, playlist_id: &str, uri: &str, ad
     send_changes(session, &format!("/playlist/v2/playlist/{playlist_id}/changes"), &list.revision, &op).await
 }
 
+/// The songs of a playlist in order, local files too, in one request.
+pub async fn playlist_uris(session: &Session, id: &str) -> anyhow::Result<Vec<String>> {
+    use librespot::core::spotify_id::SpotifyId;
+    use librespot::protocol::playlist4_external::SelectedListContent;
+    use protobuf::Message;
+
+    let id = SpotifyId::from_base62(id).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let bytes = session.spclient().get_playlist(&id).await?;
+    let list = SelectedListContent::parse_from_bytes(&bytes)?;
+    Ok(list.contents.get_or_default().items.iter().map(|item| item.uri().to_owned()).collect())
+}
+
 pub async fn rootlist_remove(session: &Session, uri: &str) -> anyhow::Result<()> {
     use librespot::protocol::playlist4_external::SelectedListContent;
     use protobuf::Message;

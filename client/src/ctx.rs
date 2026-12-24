@@ -437,9 +437,6 @@ impl Ctx {
             tokio::time::sleep(Duration::from_secs(10)).await;
             tick += 1;
             let remote = self.ui_value(|app| !app.global::<Store>().get_playing_elsewhere().is_empty()).await.unwrap_or(false);
-            if !remote && !tick.is_multiple_of(6) {
-                continue;
-            }
             if tick.is_multiple_of(6) {
                 let ctx = self.clone();
                 self.ui(move |app| {
@@ -447,6 +444,11 @@ impl Ctx {
                         ctx.refresh_panel(app);
                     }
                 });
+            }
+            // A look for another device spends the Web API quota. One found is
+            // followed by the service, which answers for it at no cost.
+            if !remote && !tick.is_multiple_of(12) {
+                continue;
             }
             let mut local = false;
             let ready = self.ui_value(|app| {

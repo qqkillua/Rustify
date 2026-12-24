@@ -152,6 +152,7 @@ pub fn artists(v: &Value) -> Vec<ArtistRef> {
         .unwrap_or_default()
 }
 
+/// A row for a local file in a playlist, from its uri alone.
 pub fn local_row(uri: &str) -> Option<TrackRow> {
     let local = crate::local::parse_uri(uri)?;
     Some(TrackRow {
@@ -840,12 +841,15 @@ pub async fn playlist_native(
         .contents
         .items
         .iter()
-        .filter(|i| matches!(i.id, SpotifyUri::Track { .. }))
+        .filter(|i| matches!(i.id, SpotifyUri::Track { .. } | SpotifyUri::Local { .. }))
         .map(|i| (i.id.clone(), i.attributes.timestamp.as_timestamp_ms(), i.attributes.added_by.clone()))
         .collect();
 
     let tracks: Vec<TrackRow> = futures::stream::iter(entries)
         .map(|(track_uri, added_ms, added_by)| async move {
+            if matches!(track_uri, SpotifyUri::Local { .. }) {
+                return local_row(&track_uri.to_uri().ok()?);
+            }
             let track = Track::get(session, &track_uri).await.ok()?;
             let id = track_uri.to_id().ok()?;
             let covers = if track.album.covers.is_empty() { &track.album.cover_group } else { &track.album.covers };
@@ -932,4 +936,22 @@ pub async fn playlist_native(
         tracks,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The library session names local files as the Web API does, so that a
+    /// playlist read either way finds the same files.
+    #[test]
+    fn local_files_keep_their_uri_through_the_library_session() {
+        for uri in ["spotify:local:40mP:Album:%E3%81%8B%E3%82%89+cover:298", "spotify:local:::Song:1"] {
+            let parsed = librespot::core::SpotifyUri::from_uri(uri).unwrap();
+            assert!(matches!(parsed, librespot::core::SpotifyUri::Local { .. }));
+            assert_eq!(parsed.to_uri().unwrap(), uri);
+            assert_eq!(local_row(uri).unwrap().uri, uri);
+        }
+        assert_eq!(local_row("spotify:local:40mP:Album:%E3%81%8B+cover:298").unwrap().name, "か cover");
+    }
 }

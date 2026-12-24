@@ -36,6 +36,7 @@ Rustify takes a different approach:
 - 6-band equalizer with presets, volume normalization, Very High / High streaming quality
 - Miniplayer, and a full screen view with synced lyrics
 - Local files: play music from your own folders with its cover art, and add it to your Spotify playlists and Liked Songs, like Spotify's app
+- Mixed playlists: local files play in their place between Spotify songs, with shuffle and repeat for the whole list, and go on when Spotify's limits stop its own songs
 - Plugins and themes: install from a file, GitHub or drag and drop, with a safety check and a Spicetify compatibility layer
 - Disk caching and request pacing to stay within Spotify API rate limits
 
@@ -130,6 +131,7 @@ User data is stored in `%LOCALAPPDATA%\Rustify`. Plugins live in `%LOCALAPPDATA%
 - Streaming quality is limited to 256 kbit/s by the Web Playback SDK. Lossless is not available.
 - Offline downloads, crossfade and Jam are not supported.
 - Spotify developer apps in development mode have low rate limits. Rustify caches responses to minimize requests.
+- Going from a Spotify song to a local file or back can leave a short pause: two players take turns.
 
 ## License
 

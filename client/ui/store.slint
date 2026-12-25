@@ -456,6 +456,7 @@ export global Player {
     in property <string> context-title;
     in property <image> art;
     in property <image> art-large;
+    in property <bool> no-art;
     in property <color> art-color: #3a3a3a;
     in property <bool> explicit;
     in property <bool> saved;
@@ -514,6 +515,7 @@ export global Panels {
     in property <bool> lyrics-synced;
     in property <color> lyrics-color: #3a3a3a;
     in property <string> lyrics-provider;
+    in property <bool> lyrics-local;
 
     callback open-panel(string);
     callback queue-tab-picked(string);

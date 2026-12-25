@@ -204,6 +204,7 @@ pub fn begin_lyrics(app: &App, track_id: &str) {
     });
     panels.set_lyrics_state("loading".into());
     panels.set_lyrics_provider("".into());
+    panels.set_lyrics_local(track_id.starts_with("spotify:local:"));
 }
 
 pub fn set_lyrics(app: &App, track_id: &str, lyrics: Option<Lyrics>) {
@@ -229,7 +230,10 @@ pub fn set_lyrics(app: &App, track_id: &str, lyrics: Option<Lyrics>) {
         .collect();
     PANELS.with(|p| p.lyrics.set_vec(data));
     panels.set_lyrics_synced(lyrics.synced && count > 1);
-    panels.set_lyrics_color(parse_color(&lyrics.background));
+    // Only Spotify sends a color along. Other words get that of the cover,
+    // bright enough for the dark lines still to come.
+    let color = if lyrics.background.is_empty() { crate::state::toned(app.global::<crate::Player>().get_art_color(), 0.15) } else { parse_color(&lyrics.background) };
+    panels.set_lyrics_color(color);
     panels.set_lyrics_provider(lyrics.provider.as_str().into());
     panels.set_lyrics_state("ready".into());
 }

@@ -91,6 +91,12 @@ component QueueRow inherits Rectangle {
         background: Theme.surface-high;
         clip: true;
 
+        if root.data.image-url == "": Icon {
+            d: Icons.note;
+            size: 20px;
+            color: Theme.text-faint;
+        }
+
         Image {
             width: 100%;
             height: 100%;
@@ -138,7 +144,7 @@ component QueueRow inherits Rectangle {
             overflow: elide;
         }
 
-        Text {
+        if root.data.artists != "": Text {
             text: root.data.artists;
             color: Theme.text-dim;
             font-size: 13px;

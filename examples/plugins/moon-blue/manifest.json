@@ -1,0 +1,29 @@
+{
+  "id": "moon-blue",
+  "type": "theme",
+  "name": "Синяя луна",
+  "version": "1.0.0",
+  "author": {
+    "name": "qqkillua",
+    "url": "https://github.com/qqkillua"
+  },
+  "description": "Ночное синее небо и ледяной голубой.",
+  "repository": "https://github.com/qqkillua/Rustify/tree/mixed-playlists/examples/plugins/moon-blue",
+  "theme": {
+    "base": "#020614",
+    "surface": "#081328",
+    "surface-raised": "#122039",
+    "surface-high": "#1e2d4b",
+    "tile": "#cedffe1a",
+    "tile-hover": "#cedffe33",
+    "hover": "#cedffe14",
+    "press": "#cedffe24",
+    "text": "#f3f7ff",
+    "text-dim": "#abbad4",
+    "text-faint": "#6e81a2",
+    "accent": "#68cbfb",
+    "accent-hover": "#a0deff",
+    "track": "#3a4d70",
+    "radius": "12"
+  }
+}

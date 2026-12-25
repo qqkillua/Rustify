@@ -687,6 +687,14 @@ impl Ctx {
 
     pub fn load_lyrics(&self, app: &App, track_id: String) {
         crate::panels::begin_lyrics(app, &track_id);
+        if track_id.starts_with("spotify:local:") {
+            let ctx = self.clone();
+            self.spawn(async move {
+                let lyrics = ctx.api.post_json::<crate::panels::Lyrics>("/local/lyrics", json!({ "uri": track_id })).await.ok();
+                ctx.ui(move |app| crate::panels::set_lyrics(app, &track_id, lyrics));
+            });
+            return;
+        }
         let uri = app.global::<Player>().get_track_uri();
         if uri.starts_with("plugin:") {
             crate::panels::set_lyrics(app, &track_id, crate::plugins::lyrics(&uri));

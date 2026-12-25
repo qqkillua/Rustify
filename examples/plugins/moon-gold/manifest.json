@@ -1,0 +1,29 @@
+{
+  "id": "moon-gold",
+  "type": "theme",
+  "name": "Золотая луна",
+  "version": "1.0.0",
+  "author": {
+    "name": "qqkillua",
+    "url": "https://github.com/qqkillua"
+  },
+  "description": "Тёмно-синяя ночь и тёплое золото.",
+  "repository": "https://github.com/qqkillua/Rustify/tree/mixed-playlists/examples/plugins/moon-gold",
+  "theme": {
+    "base": "#040610",
+    "surface": "#0e1323",
+    "surface-raised": "#1a1f33",
+    "surface-high": "#262c43",
+    "tile": "#d3ddff1a",
+    "tile-hover": "#d3ddff33",
+    "hover": "#d3ddff14",
+    "press": "#d3ddff24",
+    "text": "#f5f7fd",
+    "text-dim": "#b2b8cd",
+    "text-faint": "#777f99",
+    "accent": "#f2c35e",
+    "accent-hover": "#ffdd9a",
+    "track": "#444c67",
+    "radius": "12"
+  }
+}

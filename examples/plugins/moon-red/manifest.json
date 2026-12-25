@@ -1,0 +1,30 @@
+{
+  "id": "moon-red",
+  "type": "theme",
+  "name": "Красная луна",
+  "version": "1.0.0",
+  "author": {
+    "name": "qqkillua",
+    "url": "https://github.com/qqkillua"
+  },
+  "description": "Почти чёрный винный и алый.",
+  "repository": "https://github.com/qqkillua/Rustify/tree/mixed-playlists/examples/plugins/moon-red",
+  "theme": {
+    "base": "#110204",
+    "surface": "#240a0e",
+    "surface-raised": "#35151a",
+    "surface-high": "#452126",
+    "tile": "#fed1d51a",
+    "tile-hover": "#fed1d533",
+    "hover": "#fed1d514",
+    "press": "#fed1d524",
+    "text": "#fef4f5",
+    "text-dim": "#d1afb2",
+    "text-faint": "#9d7478",
+    "accent": "#f86a6b",
+    "accent-hover": "#ff8f8d",
+    "track": "#6a3f44",
+    "radius": "12",
+    "danger": "#ffa24d"
+  }
+}

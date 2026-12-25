@@ -104,6 +104,12 @@ export component PlayerBar inherits Rectangle {
             drop-shadow-blur: 8px;
             drop-shadow-color: #00000080;
 
+            if Player.no-art: Icon {
+                d: Icons.note;
+                size: 26px;
+                color: Theme.text-dim;
+            }
+
             Image {
                 width: 100%;
                 height: 100%;

@@ -1,0 +1,29 @@
+{
+  "id": "moonlight",
+  "type": "theme",
+  "name": "Лунный свет",
+  "version": "1.0.0",
+  "author": {
+    "name": "qqkillua",
+    "url": "https://github.com/qqkillua"
+  },
+  "description": "Только чёрный, серый и белый.",
+  "repository": "https://github.com/qqkillua/Rustify/tree/mixed-playlists/examples/plugins/moonlight",
+  "theme": {
+    "base": "#060606",
+    "surface": "#141414",
+    "surface-raised": "#202020",
+    "surface-high": "#2e2e2e",
+    "tile": "#dedede1a",
+    "tile-hover": "#dedede33",
+    "hover": "#dedede14",
+    "press": "#dedede24",
+    "text": "#f7f7f7",
+    "text-dim": "#b9b9b9",
+    "text-faint": "#808080",
+    "accent": "#eeeeee",
+    "accent-hover": "#fcfcfc",
+    "track": "#4d4d4d",
+    "radius": "12"
+  }
+}

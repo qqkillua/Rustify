@@ -19,6 +19,7 @@ mod saved;
 mod vault;
 mod search;
 mod web;
+mod words;
 #[cfg(windows)]
 mod webplayer;
 #[cfg(not(windows))]

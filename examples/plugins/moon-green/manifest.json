@@ -1,0 +1,29 @@
+{
+  "id": "moon-green",
+  "type": "theme",
+  "name": "Зелёная луна",
+  "version": "1.0.0",
+  "author": {
+    "name": "qqkillua",
+    "url": "https://github.com/qqkillua"
+  },
+  "description": "Тёмный лес и мятный свет.",
+  "repository": "https://github.com/qqkillua/Rustify/tree/mixed-playlists/examples/plugins/moon-green",
+  "theme": {
+    "base": "#000905",
+    "surface": "#031812",
+    "surface-raised": "#0b261e",
+    "surface-high": "#17342b",
+    "tile": "#c2e8d91a",
+    "tile-hover": "#c2e8d933",
+    "hover": "#c2e8d914",
+    "press": "#c2e8d924",
+    "text": "#f2f9f6",
+    "text-dim": "#a8bfb6",
+    "text-faint": "#6a887d",
+    "accent": "#5ee4aa",
+    "accent-hover": "#8df8c5",
+    "track": "#335549",
+    "radius": "12"
+  }
+}

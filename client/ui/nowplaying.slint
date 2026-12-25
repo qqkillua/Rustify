@@ -123,10 +123,10 @@ export component NowPlayingPanel inherits Rectangle {
                 drop-shadow-blur: 24px;
                 drop-shadow-color: #00000080;
 
-                if !Player.likeable && Player.art-large.width == 0: Icon {
+                if Player.no-art: Icon {
                     d: Icons.note;
                     size: parent.width * 0.3;
-                    color: Theme.text-faint;
+                    color: Theme.text-dim;
                 }
 
                 Image {
@@ -362,6 +362,12 @@ export component NowPlayingPanel inherits Rectangle {
                                 border-radius: 4px;
                                 background: Theme.surface-high;
                                 clip: true;
+
+                                if Panels.queue[0].image-url == "": Icon {
+                                    d: Icons.note;
+                                    size: 22px;
+                                    color: Theme.text-faint;
+                                }
 
                                 Image {
                                     width: 100%;

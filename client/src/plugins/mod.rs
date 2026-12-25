@@ -36,7 +36,16 @@ struct Saved {
     enabled: BTreeSet<String>,
     #[serde(default)]
     dev_mode: bool,
+    /// Themes that came with Rustify and were put in the folder once.
+    #[serde(default)]
+    bundled: BTreeSet<String>,
 }
+
+macro_rules! bundled {
+    ($($id:literal),*) => { [$(($id, include_str!(concat!("../../../examples/plugins/", $id, "/manifest.json")))),*] };
+}
+
+const BUNDLED: [(&str, &str); 7] = bundled!("moon-blue", "moon-green", "moon-red", "moon-pink", "moon-purple", "moon-gold", "moonlight");
 
 #[derive(Clone)]
 struct Found {
@@ -139,6 +148,23 @@ fn send(cmd: Cmd) {
     });
 }
 
+/// Puts the themes that come with Rustify beside the user's own. One that was
+/// removed stays away, and one that was changed is left as it is.
+fn unpack_bundled(root: &std::path::Path, done: &mut BTreeSet<String>) -> bool {
+    let mut news = false;
+    for (id, manifest) in BUNDLED {
+        if done.contains(id) {
+            continue;
+        }
+        let folder = root.join(id);
+        if folder.exists() || (std::fs::create_dir_all(&folder).is_ok() && std::fs::write(folder.join("manifest.json"), manifest).is_ok()) {
+            done.insert(id.to_owned());
+            news = true;
+        }
+    }
+    news
+}
+
 fn system_on() -> bool {
     STATE.with(|s| s.borrow().saved.system)
 }
@@ -205,7 +231,8 @@ pub fn install(app: &App, ctx: &Ctx) {
 
     let theme = app.global::<Theme>();
     let defaults: BTreeMap<String, Color> = manifest::THEME_KEYS.iter().map(|k| (k.to_string(), theme_get(&theme, k))).collect();
-    let saved: Saved = std::fs::read(saved_path()).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+    let mut saved: Saved = std::fs::read(saved_path()).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+    let news = unpack_bundled(&dir(), &mut saved.bundled);
     let _ = std::fs::remove_dir_all(staging_dir());
 
     STATE.with(|s| {
@@ -234,6 +261,9 @@ pub fn install(app: &App, ctx: &Ctx) {
         plugins.set_system(s.saved.system);
         plugins.set_folder(dir().display().to_string().into());
     });
+    if news {
+        save();
+    }
     reload(app);
 }
 
@@ -1291,4 +1321,31 @@ pub fn open_folder() {
     let _ = std::fs::create_dir_all(&path);
     #[cfg(windows)]
     let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_themes_are_sound() {
+        for (id, raw) in BUNDLED {
+            let theme = manifest::parse(raw.as_bytes(), id).unwrap();
+            assert_eq!(theme.kind, Kind::Theme);
+            assert!(review::review(&theme, "").findings.is_empty(), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_removed_theme_stays_away() {
+        let root = std::env::temp_dir().join("rustify-test-themes");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut done = BTreeSet::new();
+        assert!(unpack_bundled(&root, &mut done));
+        assert!(manifest::load(&root.join("moon-blue")).is_ok());
+        std::fs::remove_dir_all(root.join("moon-blue")).unwrap();
+        assert!(!unpack_bundled(&root, &mut done));
+        assert!(!root.join("moon-blue").exists());
+        assert!(root.join("moon-red").exists());
+    }
 }

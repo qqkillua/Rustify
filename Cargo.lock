@@ -298,6 +298,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "dirs",
+ "encoding_rs",
  "futures",
  "librespot",
  "lofty",

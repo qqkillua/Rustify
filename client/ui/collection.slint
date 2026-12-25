@@ -169,7 +169,7 @@ export component TrackRow inherits Rectangle {
                     overflow: elide;
                 }
 
-                HorizontalLayout {
+                if root.data.artists != "" || root.data.explicit: HorizontalLayout {
                     spacing: 6px;
                     alignment: start;
 

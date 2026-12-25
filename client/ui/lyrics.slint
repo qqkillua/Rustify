@@ -105,7 +105,7 @@ export component LyricsPage inherits Rectangle {
 
         if Player.has-track && Panels.lyrics-state == "none": Text {
             horizontal-alignment: center;
-            text: "Spotify doesn't have lyrics for this song yet.";
+            text: Panels.lyrics-local ? "Put a .lrc file named like the song beside it, or its words into its tags." : "Spotify doesn't have lyrics for this song yet.";
             color: #ffffffb3;
             font-size: 15px;
             wrap: word-wrap;

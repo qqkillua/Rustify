@@ -1,0 +1,29 @@
+{
+  "id": "moon-pink",
+  "type": "theme",
+  "name": "Розовая луна",
+  "version": "1.0.0",
+  "author": {
+    "name": "qqkillua",
+    "url": "https://github.com/qqkillua"
+  },
+  "description": "Тёмная слива и нежный розовый.",
+  "repository": "https://github.com/qqkillua/Rustify/tree/mixed-playlists/examples/plugins/moon-pink",
+  "theme": {
+    "base": "#0e030b",
+    "surface": "#1f0b1c",
+    "surface-raised": "#2f162a",
+    "surface-high": "#3e2339",
+    "tile": "#f8cfef1a",
+    "tile-hover": "#f8cfef33",
+    "hover": "#f8cfef14",
+    "press": "#f8cfef24",
+    "text": "#fcf4fa",
+    "text-dim": "#cab0c4",
+    "text-faint": "#94758d",
+    "accent": "#fd9bc2",
+    "accent-hover": "#ffbfd7",
+    "track": "#62405b",
+    "radius": "12"
+  }
+}

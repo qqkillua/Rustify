@@ -47,6 +47,7 @@ pub struct AppState {
     saved: crate::saved::Saved,
     artists: crate::cards::Cards,
     queue: RwLock<Option<crate::extras::KeptQueue>>,
+    words: crate::words::Finder,
     searches: RwLock<std::collections::HashMap<String, (Instant, crate::search::SearchResults)>>,
     me_turn: tokio::sync::Mutex<()>,
     library_turn: tokio::sync::Mutex<()>,
@@ -109,6 +110,7 @@ impl AppState {
             saved: Default::default(),
             artists: Default::default(),
             queue: RwLock::new(None),
+            words: Default::default(),
             searches: RwLock::new(Default::default()),
             me_turn: tokio::sync::Mutex::new(()),
             library_turn: tokio::sync::Mutex::new(()),
@@ -348,6 +350,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/local/art/{token}", get(local_art))
         .route("/local/saved", post(local_saved))
         .route("/local/play", post(local_play))
+        .route("/local/lyrics", post(local_lyrics))
         .route("/playlist/{id}/local", post(playlist_local))
         .route("/me", get(me))
         .route("/home", get(home_feed))
@@ -1388,6 +1391,22 @@ async fn transfer(State(st): Shared, Json(b): Json<TransferBody>) -> ApiResult<V
 async fn lyrics(State(st): Shared, Id(id): Id) -> ApiResult<crate::extras::Lyrics> {
     let session = st.engine.session().await.ok_or_else(|| anyhow::anyhow!("library session not ready"))?;
     Ok(Json(crate::extras::lyrics(&session, &id).await?))
+}
+
+#[derive(Deserialize)]
+struct LocalLyricsBody {
+    uri: String,
+}
+
+/// The words of a local file: its own, or else those LRCLIB has for it.
+async fn local_lyrics(State(st): Shared, Json(b): Json<LocalLyricsBody>) -> ApiResult<crate::extras::Lyrics> {
+    let track = (b.uri.len() <= 700).then(|| st.local.present(&b.uri)).flatten().ok_or_else(|| anyhow::anyhow!("not a local file"))?;
+    let path = track.path.clone();
+    if let Some(words) = tokio::task::spawn_blocking(move || crate::words::own(&path)).await.ok().flatten() {
+        return Ok(Json(words));
+    }
+    let words = st.words.find(&track).await.inspect_err(|e| tracing::warn!("lyrics from LRCLIB: {e:#}"))?;
+    Ok(Json(words.ok_or_else(|| anyhow::anyhow!("no lyrics for this file"))?))
 }
 
 async fn friends(State(st): Shared) -> ApiResult<Vec<crate::extras::Friend>> {

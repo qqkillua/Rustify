@@ -1,0 +1,29 @@
+{
+  "id": "moon-purple",
+  "type": "theme",
+  "name": "Фиолетовая луна",
+  "version": "1.0.0",
+  "author": {
+    "name": "qqkillua",
+    "url": "https://github.com/qqkillua"
+  },
+  "description": "Глубокий фиолетовый и сиреневый.",
+  "repository": "https://github.com/qqkillua/Rustify/tree/mixed-playlists/examples/plugins/moon-purple",
+  "theme": {
+    "base": "#070414",
+    "surface": "#150e29",
+    "surface-raised": "#211a3a",
+    "surface-high": "#2f274b",
+    "tile": "#ded8ff1a",
+    "tile-hover": "#ded8ff33",
+    "hover": "#ded8ff14",
+    "press": "#ded8ff24",
+    "text": "#f7f6fe",
+    "text-dim": "#b9b4d5",
+    "text-faint": "#817aa3",
+    "accent": "#c29afb",
+    "accent-hover": "#d3b8fe",
+    "track": "#4e4571",
+    "radius": "12"
+  }
+}

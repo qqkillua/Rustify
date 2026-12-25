@@ -78,7 +78,7 @@ component FullscreenLyrics inherits Rectangle {
 
         if Panels.lyrics-state == "none": Text {
             horizontal-alignment: center;
-            text: "Spotify doesn't have lyrics for this song yet.";
+            text: Panels.lyrics-local ? "Put a .lrc file named like the song beside it, or its words into its tags." : "Spotify doesn't have lyrics for this song yet.";
             color: #ffffffb3;
             font-size: 16px;
         }
@@ -136,6 +136,12 @@ export component FullscreenView inherits Rectangle {
                 Rectangle {
                     border-radius: 8px;
                     clip: true;
+
+                    if Player.no-art: Icon {
+                        d: Icons.note;
+                        size: root.art * 0.3;
+                        color: Theme.text-dim;
+                    }
 
                     Image {
                         width: 100%;
@@ -242,7 +248,7 @@ export component MiniView inherits Rectangle {
         animate opacity { duration: 400ms; }
     }
 
-    if !Player.has-track: Icon {
+    if !Player.has-track || Player.no-art: Icon {
         d: Icons.note;
         size: 56px;
         color: Theme.text-faint;

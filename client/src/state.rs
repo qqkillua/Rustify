@@ -408,9 +408,12 @@ pub fn apply_player(app: &App, state: &models::PlayerState) -> Option<TrackChang
     let small = track.image_small.as_deref().map(|u| images::key(u, 128)).unwrap_or_default();
     let large = track.image_large.as_deref().map(|u| images::key(u, COVER_PX)).unwrap_or_default();
     player.set_art(cached(&small));
+    player.set_no_art(small.is_empty() && large.is_empty());
     let large_image = cached(&large);
     if let Some(color) = art_color(&large_image) {
         player.set_art_color(color);
+    } else if large.is_empty() {
+        player.set_art_color(toned(app.global::<crate::Theme>().get_accent(), 0.035));
     }
     player.set_art_large(large_image);
 
@@ -471,6 +474,14 @@ fn group_digits(n: u64) -> String {
         out.push(ch);
     }
     out
+}
+
+/// `color` made as bright as `luminance`, from 0 to 1.
+pub fn toned(color: slint::Color, luminance: f32) -> slint::Color {
+    let linear = [color.red(), color.green(), color.blue()].map(|c| (c as f32 / 255.0).powf(2.2).max(0.002));
+    let now = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+    let [r, g, b] = linear.map(|c| ((c * luminance / now).min(1.0).powf(1.0 / 2.2) * 255.0).round() as u8);
+    slint::Color::from_rgb_u8(r, g, b)
 }
 
 fn art_color(image: &slint::Image) -> Option<slint::Color> {

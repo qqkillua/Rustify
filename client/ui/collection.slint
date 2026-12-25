@@ -402,6 +402,7 @@ export component CollectionPage inherits Rectangle {
     }
 
     scroller := Scroller {
+        page: true;
         content-height: page.preferred-height;
 
         page := VerticalLayout {

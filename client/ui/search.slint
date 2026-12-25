@@ -198,6 +198,7 @@ export component SearchPage inherits Rectangle {
     property <bool> side-by-side: root.width >= 820px;
 
     scroller := Scroller {
+        page: true;
         content-height: page.preferred-height;
 
         page := VerticalLayout {
@@ -383,6 +384,7 @@ export component CategoryPage inherits Rectangle {
     property <length> pad: 24px;
 
     scroller := Scroller {
+        page: true;
         content-height: page.preferred-height;
 
         page := VerticalLayout {

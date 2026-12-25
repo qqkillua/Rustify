@@ -586,9 +586,40 @@ export component Shortcut inherits Rectangle {
 
 export component Scroller inherits Rectangle {
     in property <length> content-height;
+    // The page itself, which opens where it was left.
+    in property <bool> page;
+    property <int> visit: Store.page-visit;
+    // How far down to go once there is enough to show.
+    property <length> goal;
     out property <length> offset: -flick.content-y;
     property <length> max-offset: max(0px, root.content-height - root.height);
     property <length> thumb-height: max(40px, root.height * root.height / max(1px, root.content-height));
+
+    function reach() {
+        if root.goal > 0px && root.height > 0px && root.max-offset >= root.goal - 1px {
+            flick.content-y = -min(root.goal, root.max-offset);
+            root.goal = 0px;
+        }
+    }
+
+    function arrive() {
+        if root.page {
+            root.goal = Store.page-goal;
+            if root.goal <= 0px {
+                flick.content-y = 0px;
+            }
+            root.reach();
+        }
+    }
+
+    init => { root.arrive(); }
+    changed visit => { root.arrive(); }
+    changed max-offset => { root.reach(); }
+    changed offset => {
+        if root.page && root.goal <= 0px {
+            Store.page-offset = root.offset;
+        }
+    }
 
     min-width: 0px;
     preferred-width: 0px;
@@ -608,6 +639,7 @@ export component Scroller inherits Rectangle {
             if root.max-offset <= 0 {
                 return reject;
             }
+            root.goal = 0px;
             flick.content-y = max(-root.max-offset, min(0px, flick.content-y + ev.delta-y));
             return accept;
         }
@@ -640,6 +672,7 @@ export component Scroller inherits Rectangle {
 
         thumb := TouchArea {
             moved => {
+                root.goal = 0px;
                 flick.content-y = max(-root.max-offset, min(0px, flick.content-y - (self.mouse-y - self.pressed-y) * root.max-offset / max(1px, root.height - root.thumb-height)));
             }
         }

@@ -445,6 +445,7 @@ export component ExtensionsPage inherits Rectangle {
     clip: true;
 
     Scroller {
+        page: true;
         content-height: body.preferred-height;
 
         body := VerticalLayout {
@@ -674,6 +675,7 @@ export component ExtensionPage inherits Rectangle {
     }
 
     if Plugins.has-selected: Scroller {
+        page: true;
         content-height: body.preferred-height;
 
         body := VerticalLayout {

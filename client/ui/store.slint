@@ -192,6 +192,10 @@ export global Store {
     in-out property <string> library-filter;
     in-out property <string> home-filter: "all";
     in property <string> page: "home";
+    // Counts the pages put up. Each opens as far down as it was left.
+    in property <int> page-visit;
+    in property <length> page-goal;
+    in-out property <length> page-offset;
     in property <bool> can-back;
     in property <bool> can-forward;
     in property <CollectionData> collection;

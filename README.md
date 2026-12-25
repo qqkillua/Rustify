@@ -39,7 +39,9 @@ Rustify takes a different approach:
 - Mixed playlists: local files play in their place between Spotify songs, with shuffle and repeat for the whole list, and go on when Spotify's limits stop its own songs
 - Plugins and themes: install from a file, GitHub or drag and drop, with a safety check and a Spicetify compatibility layer
 - Disk caching and request pacing to stay within Spotify API rate limits: a playlist you have opened shows at once, also after a restart, and is checked for changes behind it
-- Lyrics for local files: from a `.lrc` file of the same name beside the song, from its tags, or else from [LRCLIB](https://lrclib.net), which is sent the title, artist, album and length of that song while its lyrics are open
+- Lyrics for local files: from a `.lrc` file of the same name beside the song, or from its tags
+- Lyrics that neither a file nor Spotify has come from [LRCLIB](https://lrclib.net), which is sent the title, artist, album and length of that song while its lyrics are open
+- Going back to a page opens it where it was left
 - Seven dark themes come with it: six moons and moonlight
 - Few Web API requests per song: likes and followed artists come from the library session, artist cards are kept for a week, and the queue moves on by itself between answers
 

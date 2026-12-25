@@ -8,6 +8,8 @@ use std::{
 };
 
 const BATCH: usize = 80;
+/// The height of a row in `TrackRow`.
+const ROW: f32 = 52.0;
 pub const TRACK_PX: u32 = 80;
 const HEADER_PX: u32 = 480;
 const LIKED: &str = "liked";
@@ -34,6 +36,10 @@ pub enum Route {
 struct Pages {
     history: RefCell<Vec<Route>>,
     pos: Cell<usize>,
+    /// How far down each page of the history was left.
+    offsets: RefCell<Vec<f32>>,
+    /// The list that fills the page, as Spotify told it.
+    shown: RefCell<Option<(Route, Collection)>>,
     tracks_all: RefCell<Vec<TrackData>>,
     base: RefCell<Vec<TrackData>>,
     view: RefCell<(String, String, bool)>,
@@ -54,6 +60,8 @@ thread_local! {
     static PAGES: Pages = Pages {
         history: RefCell::new(vec![Route::Home]),
         pos: Cell::new(0),
+        offsets: RefCell::new(vec![0.0]),
+        shown: RefCell::new(None),
         tracks_all: RefCell::new(Vec::new()),
         base: RefCell::new(Vec::new()),
         view: RefCell::new((String::new(), "custom".into(), false)),
@@ -113,18 +121,35 @@ fn current_route() -> Route {
     PAGES.with(|p| p.history.borrow()[p.pos.get()].clone())
 }
 
-fn show(app: &App) -> Route {
+/// Notes how far down the page was left that is about to go.
+fn leave(app: &App) {
+    PAGES.with(|p| {
+        if let Some(offset) = p.offsets.borrow_mut().get_mut(p.pos.get()) {
+            *offset = app.global::<Store>().get_page_offset();
+        }
+    });
+}
+
+/// Puts the current page up, `again` when it was open before.
+fn show(app: &App, again: bool) -> Route {
     let route = current_route();
     let store = app.global::<Store>();
+    let goal = PAGES.with(|p| p.offsets.borrow().get(p.pos.get()).copied().unwrap_or_default());
+    store.set_page_goal(goal);
+    store.set_page_offset(goal);
+    store.set_page_visit(store.get_page_visit().wrapping_add(1));
     PAGES.with(|p| {
         store.set_can_back(p.pos.get() > 0);
         store.set_can_forward(p.pos.get() + 1 < p.history.borrow().len());
     });
     match &route {
         Route::Home => store.set_page("home".into()),
+        // The list is still there, only another page was over it.
+        Route::Collection { .. } if again && is_shown(&route) => store.set_page("collection".into()),
         Route::Collection { kind, id } => {
             crate::find::reset(app);
             PAGES.with(|p| {
+                *p.shown.borrow_mut() = None;
                 p.tracks_all.borrow_mut().clear();
                 p.base.borrow_mut().clear();
                 *p.view.borrow_mut() = (String::new(), "custom".into(), false);
@@ -233,19 +258,28 @@ pub fn show_all(app: &App, section: SectionData, search: bool) -> Route {
     push(app, Route::ShowAll { title })
 }
 
+fn is_shown(route: &Route) -> bool {
+    PAGES.with(|p| p.shown.borrow().as_ref().is_some_and(|(shown, _)| shown == route) && p.tracks.row_count() > 0)
+}
+
 pub fn push(app: &App, route: Route) -> Route {
+    leave(app);
     PAGES.with(|p| {
         let mut history = p.history.borrow_mut();
+        let mut offsets = p.offsets.borrow_mut();
         if history[p.pos.get()] != route {
             history.truncate(p.pos.get() + 1);
             history.push(route);
             p.pos.set(history.len() - 1);
         }
+        offsets.truncate(p.pos.get());
+        offsets.resize(history.len(), 0.0);
     });
-    show(app)
+    show(app, false)
 }
 
 pub fn back(app: &App) -> Option<Route> {
+    leave(app);
     let moved = PAGES.with(|p| {
         let can = p.pos.get() > 0;
         if can {
@@ -253,10 +287,11 @@ pub fn back(app: &App) -> Option<Route> {
         }
         can
     });
-    moved.then(|| show(app))
+    moved.then(|| show(app, true))
 }
 
 pub fn forward(app: &App) -> Option<Route> {
+    leave(app);
     let moved = PAGES.with(|p| {
         let can = p.pos.get() + 1 < p.history.borrow().len();
         if can {
@@ -264,7 +299,7 @@ pub fn forward(app: &App) -> Option<Route> {
         }
         can
     });
-    moved.then(|| show(app))
+    moved.then(|| show(app, true))
 }
 
 pub fn set_collection(app: &App, route: &Route, c: &Collection) -> Vec<String> {
@@ -272,6 +307,11 @@ pub fn set_collection(app: &App, route: &Route, c: &Collection) -> Vec<String> {
         return Vec::new();
     }
     let store = app.global::<Store>();
+    // Built anew, the list would jump under the pointer for nothing.
+    if is_shown(route) && PAGES.with(|p| p.shown.borrow().as_ref().is_some_and(|(_, shown)| shown.same_as(c))) {
+        store.set_collection_loading(false);
+        return Vec::new();
+    }
     let header_key = c.image.as_deref().map(|u| images::key(u, HEADER_PX)).unwrap_or_default();
     let owner_key = c.owner_image.as_deref().map(|u| images::key(u, 64)).unwrap_or_default();
     let mut extra = Vec::new();
@@ -319,8 +359,18 @@ pub fn set_collection(app: &App, route: &Route, c: &Collection) -> Vec<String> {
         .map(|(i, t)| track_data(i, t, c.show_art, c.show_added_by))
         .collect();
 
-    PAGES.with(|p| *p.base.borrow_mut() = rows);
+    // As many rows as there were, or as many as it takes to get back down to
+    // where the page was left.
+    let rows_down = (store.get_page_goal().max(store.get_page_offset()) / ROW) as usize + BATCH / 2;
+    let before = PAGES.with(|p| {
+        *p.base.borrow_mut() = rows;
+        *p.shown.borrow_mut() = Some((route.clone(), c.clone()));
+        p.tracks.row_count()
+    });
     let mut keys = apply_view(app);
+    while PAGES.with(|p| p.tracks.row_count() < before.max(rows_down).min(p.tracks_all.borrow().len())) {
+        keys.extend(load_more(app));
+    }
     if !header_key.is_empty() {
         keys.insert(0, header_key);
     }

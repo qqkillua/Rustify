@@ -251,6 +251,7 @@ export component ShowAllPage inherits Rectangle {
     clip: true;
 
     scroller := Scroller {
+        page: true;
         content-height: content.preferred-height;
 
         content := VerticalLayout {
@@ -315,6 +316,7 @@ export component HomePage inherits Rectangle {
     }
 
     scroller := Scroller {
+        page: true;
         content-height: content.preferred-height;
 
         content := VerticalLayout {

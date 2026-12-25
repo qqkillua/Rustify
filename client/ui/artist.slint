@@ -20,6 +20,7 @@ export component ArtistPage inherits Rectangle {
     property <bool> show-more: false;
 
     scroller := Scroller {
+        page: true;
         content-height: page.preferred-height;
 
         page := VerticalLayout {

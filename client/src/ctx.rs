@@ -687,23 +687,34 @@ impl Ctx {
 
     pub fn load_lyrics(&self, app: &App, track_id: String) {
         crate::panels::begin_lyrics(app, &track_id);
-        if track_id.starts_with("spotify:local:") {
-            let ctx = self.clone();
-            self.spawn(async move {
-                let lyrics = ctx.api.post_json::<crate::panels::Lyrics>("/local/lyrics", json!({ "uri": track_id })).await.ok();
-                ctx.ui(move |app| crate::panels::set_lyrics(app, &track_id, lyrics));
-            });
-            return;
-        }
+        let local = track_id.starts_with("spotify:local:");
         let uri = app.global::<Player>().get_track_uri();
-        if uri.starts_with("plugin:") {
+        if !local && uri.starts_with("plugin:") {
             crate::panels::set_lyrics(app, &track_id, crate::plugins::lyrics(&uri));
             return;
         }
         let ctx = self.clone();
         self.spawn(async move {
-            let lyrics = ctx.api.get::<crate::panels::Lyrics>(&format!("/lyrics/{track_id}")).await.ok();
-            ctx.ui(move |app| crate::panels::set_lyrics(app, &track_id, lyrics));
+            for wait in [0, 3, 10, 30] {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                let song = track_id.clone();
+                if ctx.ui_value(move |_| crate::panels::lyrics_track() == song).await.ok() != Some(true) {
+                    return;
+                }
+                let answer = if local {
+                    ctx.api.post_json::<crate::panels::Lyrics>("/local/lyrics", json!({ "uri": track_id })).await
+                } else {
+                    ctx.api.get_slow::<crate::panels::Lyrics>(&format!("/lyrics/{track_id}")).await
+                };
+                let song = track_id.clone();
+                match answer {
+                    Ok(lyrics) => return ctx.ui(move |app| crate::panels::set_lyrics(app, &song, Some(lyrics))),
+                    Err(e) => {
+                        tracing::warn!("lyrics: {e}");
+                        ctx.ui(move |app| crate::panels::lyrics_failed(app, &song));
+                    }
+                }
+            }
         });
     }
 

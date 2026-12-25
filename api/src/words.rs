@@ -1,8 +1,9 @@
-//! The words of a local file. Spotify has none for it, so they come from a
-//! `.lrc` file of the same name beside it, from its own tags, or from
-//! [LRCLIB](https://lrclib.net), a free collection that needs no account.
+//! Words that Spotify does not have. Those of a local file come from a `.lrc`
+//! file of the same name beside it or from its own tags, and those of any
+//! other song from [LRCLIB](https://lrclib.net), a free collection that needs
+//! no account.
 
-use crate::{extras::{LyricLine, Lyrics}, local::LocalTrack};
+use crate::{extras::{LyricLine, Lyrics}, local::LocalTrack, models::NowPlaying};
 use lofty::{config::ParseOptions, file::{AudioFile, FileType, TaggedFileExt}, id3::v2::{Frame, SynchronizedTextFrame, TimestampFormat}, mpeg::MpegFile, tag::ItemKey};
 use serde::Deserialize;
 use std::{collections::HashMap, path::Path, time::{Duration, Instant}};
@@ -17,6 +18,9 @@ const MAX_LINES: usize = 3000;
 const DRIFT: f64 = 3.0;
 /// Above this it is another recording altogether.
 const OTHER: f64 = 90.0;
+/// Spotify knows its songs by their exact names. A bigger difference is
+/// another song of that name.
+const OTHER_EXACT: f64 = 15.0;
 /// A pause shorter than this is not worth a line of its own.
 const PAUSE: u64 = 4000;
 /// How long a song that LRCLIB does not have is not looked for again.
@@ -236,6 +240,8 @@ struct Song<'a> {
     seconds: f64,
     /// All that its tags and its name say.
     known: String,
+    /// The title is the title, with nothing else in it.
+    exact: bool,
 }
 
 impl<'a> Song<'a> {
@@ -247,14 +253,30 @@ impl<'a> Song<'a> {
             album: &track.album,
             seconds: f64::from(track.duration_ms) / 1000.0,
             known: norm(&format!("{} {} {stem}", track.title, track.artist)),
+            exact: false,
+        }
+    }
+
+    fn of_spotify(track: &'a NowPlaying) -> Self {
+        let artists: Vec<&str> = track.artists.iter().map(|artist| artist.name.as_str()).collect();
+        Self {
+            title: &track.name,
+            artist: artists.first().copied().unwrap_or_default(),
+            album: &track.album,
+            seconds: f64::from(track.duration_ms) / 1000.0,
+            known: norm(&artists.join(" ")),
+            exact: true,
         }
     }
 
     /// The words of `record` if it is this song, and how far its length is
     /// off. Another recording of it gives the words without their times.
     fn words(&self, record: &Record) -> Option<(f64, Lyrics)> {
-        let title = norm(short(record.track_name.as_deref()?));
-        let named = title == norm(short(self.title)) || (title.chars().count() >= 2 && self.known.contains(&title));
+        let full = record.track_name.as_deref()?;
+        let title = norm(short(full));
+        let named = norm(full) == norm(self.title)
+            || (!title.is_empty() && title == norm(short(self.title)))
+            || (!self.exact && title.chars().count() >= 2 && self.known.contains(&title));
         let artist = record.artist_name.as_deref()?;
         let by = [artist].into_iter().chain(artist.split([',', ';', '&', '/', '、'])).chain(artist.split(" feat")).map(norm).any(|artist| !artist.is_empty() && self.known.contains(&artist));
         let mine = norm(self.artist);
@@ -264,7 +286,7 @@ impl<'a> Song<'a> {
         }
         let drift = record.duration.filter(|d| *d > 0.0 && self.seconds > 0.0).map(|d| (d - self.seconds).abs());
         let off = drift.unwrap_or(DRIFT + 1.0);
-        if off > OTHER {
+        if off > if self.exact { OTHER_EXACT } else { OTHER } {
             return None;
         }
         let timed = record.synced_lyrics.as_deref().and_then(parse).filter(|words| words.synced);
@@ -301,16 +323,24 @@ impl Finder {
     }
 
     pub async fn find(&self, track: &LocalTrack) -> anyhow::Result<Option<Lyrics>> {
-        if let Some((at, found)) = self.seen.lock().await.get(&track.uri)
+        self.look(&track.uri, Song::of(track)).await
+    }
+
+    pub async fn find_spotify(&self, track: &NowPlaying) -> anyhow::Result<Option<Lyrics>> {
+        self.look(&track.uri, Song::of_spotify(track)).await
+    }
+
+    async fn look(&self, uri: &str, song: Song<'_>) -> anyhow::Result<Option<Lyrics>> {
+        if let Some((at, found)) = self.seen.lock().await.get(uri)
             && (found.is_some() || at.elapsed() < MISSED) {
                 return Ok(found.clone());
             }
-        let found = self.search(&Song::of(track)).await?;
+        let found = self.search(&song).await?;
         let mut seen = self.seen.lock().await;
         if seen.len() >= MOST {
             seen.clear();
         }
-        seen.insert(track.uri.clone(), (Instant::now(), found.clone()));
+        seen.insert(uri.to_owned(), (Instant::now(), found.clone()));
         Ok(found)
     }
 
@@ -488,6 +518,31 @@ mod tests {
         assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["/search Doll"]);
         assert!(finder.find(&cover).await.unwrap().is_some());
         assert!(asked.lock().unwrap().is_empty(), "known by now");
+    }
+
+    fn on_spotify(title: &str, artists: &[&str], seconds: u32) -> NowPlaying {
+        NowPlaying {
+            id: "x".into(),
+            uri: format!("spotify:track:{title}{artists:?}{seconds}"),
+            name: title.into(),
+            artists: artists.iter().map(|name| crate::models::ArtistRef { name: (*name).into(), id: String::new() }).collect(),
+            album: String::new(),
+            album_id: String::new(),
+            image_small: None,
+            image_large: None,
+            duration_ms: seconds * 1000,
+            explicit: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_song_of_spotify_has_to_fit_better() {
+        let (finder, _) = lrclib().await;
+        assert!(finder.find_spotify(&on_spotify("Doll", &["Raon", "Guest"], 180)).await.unwrap().unwrap().synced);
+        assert!(finder.find_spotify(&on_spotify("Doll (feat. Guest)", &["Raon"], 180)).await.unwrap().unwrap().synced);
+        assert!(finder.find_spotify(&on_spotify("Doll House", &["Raon"], 180)).await.unwrap().is_none(), "another title");
+        assert!(finder.find_spotify(&on_spotify("Doll", &["Raon"], 210)).await.unwrap().is_none(), "another recording");
+        assert!(finder.find_spotify(&on_spotify("Doll", &["Nobody"], 180)).await.unwrap().is_none());
     }
 
     #[tokio::test]

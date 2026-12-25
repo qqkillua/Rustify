@@ -48,6 +48,8 @@ pub struct AppState {
     artists: crate::cards::Cards,
     queue: RwLock<Option<crate::extras::KeptQueue>>,
     words: crate::words::Finder,
+    /// The words of the last songs, so that opening them again asks nobody.
+    shown_words: tokio::sync::Mutex<std::collections::VecDeque<(String, crate::extras::Lyrics)>>,
     searches: RwLock<std::collections::HashMap<String, (Instant, crate::search::SearchResults)>>,
     me_turn: tokio::sync::Mutex<()>,
     library_turn: tokio::sync::Mutex<()>,
@@ -111,6 +113,7 @@ impl AppState {
             artists: Default::default(),
             queue: RwLock::new(None),
             words: Default::default(),
+            shown_words: Default::default(),
             searches: RwLock::new(Default::default()),
             me_turn: tokio::sync::Mutex::new(()),
             library_turn: tokio::sync::Mutex::new(()),
@@ -1388,9 +1391,44 @@ async fn transfer(State(st): Shared, Json(b): Json<TransferBody>) -> ApiResult<V
     Ok(Json(json!({ "ok": true })))
 }
 
+/// The words of a Spotify song, without lines when nobody has any. An error
+/// means that this could not be found out.
 async fn lyrics(State(st): Shared, Id(id): Id) -> ApiResult<crate::extras::Lyrics> {
-    let session = st.engine.session().await.ok_or_else(|| anyhow::anyhow!("library session not ready"))?;
-    Ok(Json(crate::extras::lyrics(&session, &id).await?))
+    if let Some((_, words)) = st.shown_words.lock().await.iter().find(|(song, _)| *song == id) {
+        return Ok(Json(words.clone()));
+    }
+    let of_spotify = match st.engine.session_or_wait(Duration::from_secs(6)).await {
+        Some(session) => crate::extras::lyrics(&session, &id).await,
+        None => Err(anyhow::anyhow!("library session not ready")),
+    };
+    let found = match of_spotify {
+        Ok(Some(words)) => Some(words),
+        other => {
+            let failed = other.err();
+            if let Some(e) = &failed {
+                tracing::warn!("lyrics of {id}: {e:#}");
+            }
+            let song = st.engine.current().await.track.filter(|track| track.id == id);
+            let elsewhere = match &song {
+                Some(song) => st.words.find_spotify(song).await.inspect_err(|e| tracing::warn!("lyrics from LRCLIB: {e:#}")),
+                None => Ok(None),
+            };
+            match (elsewhere, failed) {
+                (Ok(Some(words)), _) => Some(words),
+                (Ok(None), None) => None,
+                (Err(e), _) | (_, Some(e)) => return Err(e.into()),
+            }
+        }
+    };
+    let Some(words) = found else {
+        return Ok(Json(crate::extras::Lyrics { synced: false, lines: Vec::new(), background: String::new(), provider: String::new() }));
+    };
+    let mut shown = st.shown_words.lock().await;
+    if shown.len() >= 100 {
+        shown.pop_front();
+    }
+    shown.push_back((id, words.clone()));
+    Ok(Json(words))
 }
 
 #[derive(Deserialize)]
@@ -1406,7 +1444,7 @@ async fn local_lyrics(State(st): Shared, Json(b): Json<LocalLyricsBody>) -> ApiR
         return Ok(Json(words));
     }
     let words = st.words.find(&track).await.inspect_err(|e| tracing::warn!("lyrics from LRCLIB: {e:#}"))?;
-    Ok(Json(words.ok_or_else(|| anyhow::anyhow!("no lyrics for this file"))?))
+    Ok(Json(words.unwrap_or_else(|| crate::extras::Lyrics { synced: false, lines: Vec::new(), background: String::new(), provider: String::new() })))
 }
 
 async fn friends(State(st): Shared) -> ApiResult<Vec<crate::extras::Friend>> {

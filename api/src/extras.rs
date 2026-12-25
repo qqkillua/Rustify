@@ -77,6 +77,12 @@ pub struct Lyrics {
     pub provider: String,
 }
 
+impl Lyrics {
+    pub fn has_words(&self) -> bool {
+        self.lines.iter().any(|line| !line.text.trim().is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Friend {
     pub user_uri: String,
@@ -244,17 +250,26 @@ fn argb_hex(value: Option<&Value>) -> String {
     format!("#{:06x}", raw & 0x00ff_ffff)
 }
 
-pub async fn lyrics(session: &Session, track_id: &str) -> anyhow::Result<Lyrics> {
+/// The words Spotify has for a song, `None` when it has none.
+pub async fn lyrics(session: &Session, track_id: &str) -> anyhow::Result<Option<Lyrics>> {
     let path = format!("/color-lyrics/v2/track/{track_id}?format=json&vocalRemoval=false&market=from_token");
-    let bytes = session
-        .spclient()
-        .request_as_json(&Method::GET, &path, None, None)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut waits = [400, 1500].into_iter();
+    // One answer that fails says nothing about the song.
+    let bytes = loop {
+        let answer = tokio::time::timeout(Duration::from_secs(8), session.spclient().request_as_json(&Method::GET, &path, None, None)).await;
+        let error = match answer {
+            Ok(Ok(bytes)) => break bytes,
+            Ok(Err(e)) if e.kind == librespot::core::error::ErrorKind::NotFound => return Ok(None),
+            Ok(Err(e)) => anyhow::anyhow!("{e}"),
+            Err(_) => anyhow::anyhow!("no answer"),
+        };
+        let Some(wait) = waits.next() else { return Err(error) };
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    };
     let v: Value = serde_json::from_slice(&bytes)?;
     let body = v.get("lyrics").cloned().unwrap_or_default();
     let synced = s(&body, "syncType") == "LINE_SYNCED";
-    Ok(Lyrics {
+    let lyrics = Lyrics {
         synced,
         lines: body
             .get("lines")
@@ -268,7 +283,8 @@ pub async fn lyrics(session: &Session, track_id: &str) -> anyhow::Result<Lyrics>
             .collect(),
         background: argb_hex(v.pointer("/colors/background")),
         provider: s(&body, "providerDisplayName"),
-    })
+    };
+    Ok(Some(lyrics).filter(Lyrics::has_words))
 }
 
 pub async fn friends(session: &Session) -> anyhow::Result<Vec<Friend>> {

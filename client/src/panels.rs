@@ -207,6 +207,13 @@ pub fn begin_lyrics(app: &App, track_id: &str) {
     panels.set_lyrics_local(track_id.starts_with("spotify:local:"));
 }
 
+/// Nobody could be asked for the words, which is not the same as having none.
+pub fn lyrics_failed(app: &App, track_id: &str) {
+    if lyrics_track() == track_id {
+        app.global::<Panels>().set_lyrics_state("failed".into());
+    }
+}
+
 pub fn set_lyrics(app: &App, track_id: &str, lyrics: Option<Lyrics>) {
     if lyrics_track() != track_id {
         return;

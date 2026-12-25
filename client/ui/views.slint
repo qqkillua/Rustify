@@ -70,15 +70,15 @@ component FullscreenLyrics inherits Rectangle {
 
         Text {
             horizontal-alignment: center;
-            text: Panels.lyrics-state == "loading" ? "Loading lyrics…" : "No lyrics for this one";
+            text: Panels.lyrics-state == "loading" ? "Loading lyrics…" : Panels.lyrics-state == "failed" ? "The lyrics didn't load" : "No lyrics for this one";
             color: Theme.text;
             font-size: 32px;
             font-weight: 800;
         }
 
-        if Panels.lyrics-state == "none": Text {
+        if (Panels.lyrics-state == "none" || Panels.lyrics-state == "failed"): Text {
             horizontal-alignment: center;
-            text: Panels.lyrics-local ? "Put a .lrc file named like the song beside it, or its words into its tags." : "Spotify doesn't have lyrics for this song yet.";
+            text: Panels.lyrics-state == "failed" ? "Trying again in a moment." : Panels.lyrics-local ? "Put a .lrc file named like the song beside it, or its words into its tags." : "Neither Spotify nor LRCLIB has lyrics for this song yet.";
             color: #ffffffb3;
             font-size: 16px;
         }

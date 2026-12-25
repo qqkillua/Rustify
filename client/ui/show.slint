@@ -209,6 +209,7 @@ export component ShowPage inherits Rectangle {
     property <length> scroll: scroller.offset;
 
     scroller := Scroller {
+        page: true;
         content-height: page.preferred-height;
 
         page := VerticalLayout {

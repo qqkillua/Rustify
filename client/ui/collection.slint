@@ -205,7 +205,8 @@ export component TrackRow inherits Rectangle {
             overflow: elide;
         }
 
-        if root.liked-row && root.lit: Rectangle {
+        // In Liked Songs every row has it, so there it waits for the pointer.
+        if root.liked-row ? root.lit : root.data.saved: Rectangle {
             x: cols.check-x;
             width: 16px;
             height: 16px;

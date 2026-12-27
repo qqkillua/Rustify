@@ -212,7 +212,15 @@ impl Ctx {
     async fn watch_status(self) {
         loop {
             if let Ok(status) = self.api.get::<models::AuthStatus>("/auth/status").await {
+                let ctx = self.clone();
                 self.ui(move |app| {
+                    if !status.logged_in {
+                        if !crate::added::missing() {
+                            crate::added::forget(app);
+                        }
+                    } else if status.library_ready && crate::added::missing() {
+                        crate::added::refresh(&ctx, false);
+                    }
                     let store = app.global::<Store>();
                     store.set_player_status(status.player_status.into());
                     store.set_library_missing(status.logged_in && !status.library_ready);
@@ -402,6 +410,8 @@ impl Ctx {
         if let Ok(items) = self.api.get::<Vec<models::Card>>("/library").await {
             self.ui_then_images(move |app| state::set_library(app, &items));
         }
+        let ctx = self.clone();
+        self.ui(move |_| crate::added::refresh(&ctx, true));
         self.refresh_options().await;
     }
 
@@ -835,6 +845,12 @@ impl Ctx {
     }
 
     pub fn load_route(&self, route: Route) {
+        let ctx = self.clone();
+        self.ui(move |_| {
+            if !crate::added::missing() {
+                crate::added::refresh(&ctx, false);
+            }
+        });
         if route == Route::News {
             let ctx = self.clone();
             self.spawn(async move {

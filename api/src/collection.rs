@@ -636,6 +636,11 @@ impl PlaylistIndex {
         self.playlists.read().await.clone()
     }
 
+    /// The songs of all the user's own playlists.
+    pub async fn songs(&self) -> HashSet<String> {
+        self.entries.read().await.values().flat_map(|e| e.tracks.iter().cloned()).collect()
+    }
+
     pub async fn containing(&self, track_id: &str) -> Vec<String> {
         self.entries
             .read()

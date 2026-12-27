@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -204,12 +204,13 @@ impl AppState {
     /// Whether `uri` is saved, as the library session knows it. This costs no
     /// quota. `None` when the session has no answer.
     async fn saved_natively(&self, uri: &str) -> Option<bool> {
-        let load = |list: &'static str| async move {
-            let session = self.engine.session().await.ok_or_else(|| anyhow::anyhow!("library session not ready"))?;
-            let items = tokio::time::timeout(Duration::from_secs(10), crate::native::collection_items_tried(&session, list, 1)).await??;
-            Ok(items.into_iter().map(|(uri, _)| uri).collect())
-        };
-        self.saved.has(uri, load).await
+        self.saved.has(uri, |list| self.saved_list(list)).await
+    }
+
+    async fn saved_list(&self, list: &'static str) -> anyhow::Result<Vec<String>> {
+        let session = self.engine.session().await.ok_or_else(|| anyhow::anyhow!("library session not ready"))?;
+        let items = tokio::time::timeout(Duration::from_secs(10), crate::native::collection_items_tried(&session, list, 1)).await??;
+        Ok(items.into_iter().map(|(uri, _)| uri).collect())
     }
 
     async fn in_library(&self, uri: &str) -> bool {
@@ -365,6 +366,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/track/{id}", get(track_info))
         .route("/player/queue", post(player_queue))
         .route("/saved/{id}", get(saved).post(update_saved))
+        .route("/added", get(added))
         .route("/playlists/editable", get(editable_playlists))
         .route("/playlists", post(create_playlist))
         .route("/player", get(player_state))
@@ -1096,6 +1098,21 @@ async fn saved(State(st): Shared, Id(id): Id) -> ApiResult<SavedState> {
     Ok(Json(SavedState { liked, playlists: st.index.containing(&id).await }))
 }
 
+#[derive(Serialize)]
+struct Added {
+    /// The addresses of the songs in Liked Songs.
+    liked: Vec<String>,
+    /// The ids of the songs in the user's own playlists.
+    listed: Vec<String>,
+}
+
+/// What the user has added, to mark it in any list. It costs no quota: both
+/// parts are kept here for other uses already.
+async fn added(State(st): Shared) -> ApiResult<Added> {
+    let liked = st.saved.songs(|list| st.saved_list(list)).await.ok_or_else(|| anyhow::anyhow!("library session not ready"))?;
+    Ok(Json(Added { liked, listed: st.index.songs().await.into_iter().collect() }))
+}
+
 #[derive(Deserialize)]
 struct SavedBody {
     liked: Option<bool>,
@@ -1783,6 +1800,20 @@ mod tests {
         .unwrap();
         let auth = Arc::new(Auth::for_test(&["token"]));
         (AppState::with(config, auth.clone(), WebApi::at(auth, &base)), asked, playing)
+    }
+
+    #[tokio::test]
+    async fn added_songs_are_told_without_asking() {
+        let (st, asked, _) = spotify().await;
+        assert!(added(State(st.clone())).await.is_err(), "not known is not the same as none");
+        let saved = ["spotify:track:one", "spotify:album:two", "spotify:local:a:b:c:3"].map(String::from).to_vec();
+        st.saved.has("spotify:track:x", async |_| Ok(saved)).await;
+        st.saved.changed("spotify:track:new", true).await;
+        st.saved.changed("spotify:track:one", false).await;
+        let Json(mut songs) = added(State(st.clone())).await.ok().unwrap();
+        songs.liked.sort();
+        assert_eq!(songs.liked, ["spotify:local:a:b:c:3", "spotify:track:new"]);
+        assert!(asked.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

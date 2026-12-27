@@ -1,6 +1,7 @@
 #![cfg_attr(not(feature = "dev"), windows_subsystem = "windows")]
 
 mod account;
+mod added;
 mod api;
 mod bindings;
 mod config;

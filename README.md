@@ -42,6 +42,7 @@ Rustify takes a different approach:
 - Lyrics for local files: from a `.lrc` file of the same name beside the song, or from its tags
 - Lyrics that neither a file nor Spotify has come from [LRCLIB](https://lrclib.net), which is sent the title, artist, album and length of that song while its lyrics are open
 - Going back to a page opens it where it was left
+- Songs already in Liked Songs or in a playlist of yours have a check in every list
 - Seven dark themes come with it: six moons and moonlight
 - Few Web API requests per song: likes and followed artists come from the library session, artist cards are kept for a week, and the queue moves on by itself between answers
 

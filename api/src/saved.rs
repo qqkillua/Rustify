@@ -40,12 +40,27 @@ impl Saved {
     where
         F: Future<Output = anyhow::Result<Vec<String>>>,
     {
-        let list = list_of(uri)?;
-        if let Some(found) = self.look(list, uri, FRESH).await {
+        self.read(list_of(uri)?, load, |all| all.contains(uri)).await
+    }
+
+    /// Every song of Liked Songs, files on this computer among them.
+    pub async fn songs<F>(&self, load: impl FnOnce(&'static str) -> F) -> Option<Vec<String>>
+    where
+        F: Future<Output = anyhow::Result<Vec<String>>>,
+    {
+        let song = |uri: &&String| uri.starts_with("spotify:track:") || uri.starts_with("spotify:local:");
+        self.read("collection", load, |all| all.iter().filter(song).cloned().collect()).await
+    }
+
+    async fn read<F, T>(&self, list: &'static str, load: impl FnOnce(&'static str) -> F, answer: impl Fn(&HashSet<String>) -> T) -> Option<T>
+    where
+        F: Future<Output = anyhow::Result<Vec<String>>>,
+    {
+        if let Some(found) = self.look(list, FRESH, &answer).await {
             return Some(found);
         }
         let _turn = self.turn.lock().await;
-        if let Some(found) = self.look(list, uri, FRESH).await {
+        if let Some(found) = self.look(list, FRESH, &answer).await {
             return Some(found);
         }
         match load(list).await {
@@ -57,19 +72,19 @@ impl Saved {
                         put(&mut all, uri, *saved);
                     }
                 }
-                let found = all.contains(uri);
+                let found = answer(&all);
                 lists.insert(list, (Instant::now(), all));
                 Some(found)
             }
             Err(e) => {
                 tracing::warn!("saved items: {e:#}");
-                self.look(list, uri, USABLE).await
+                self.look(list, USABLE, &answer).await
             }
         }
     }
 
-    async fn look(&self, list: &str, uri: &str, within: Duration) -> Option<bool> {
-        self.lists.read().await.get(list).filter(|(at, _)| at.elapsed() < within).map(|(_, all)| all.contains(uri))
+    async fn look<T>(&self, list: &str, within: Duration, answer: impl Fn(&HashSet<String>) -> T) -> Option<T> {
+        self.lists.read().await.get(list).filter(|(at, _)| at.elapsed() < within).map(|(_, all)| answer(all))
     }
 
     /// `uri` was saved here, or taken out.

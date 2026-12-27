@@ -136,6 +136,14 @@ pub struct TrackRow {
     pub local_file: bool,
 }
 
+/// The songs the user has added: addresses of liked ones, and ids of those in
+/// the user's own playlists.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Added {
+    pub liked: Vec<String>,
+    pub listed: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Collection {
     pub id: String,

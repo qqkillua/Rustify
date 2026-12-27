@@ -97,6 +97,15 @@ pub fn track_in_view(uri: &str) -> bool {
     PAGES.with(|p| p.tracks_all.borrow().iter().any(|t| t.uri == uri))
 }
 
+/// The rows behind the ones shown.
+pub fn mark_added(own: bool) {
+    PAGES.with(|p| {
+        for row in p.tracks_all.borrow_mut().iter_mut().chain(p.base.borrow_mut().iter_mut()) {
+            row.saved = crate::added::is(&row.uri, own);
+        }
+    });
+}
+
 pub fn remove_track(uri: &str) {
     PAGES.with(|p| {
         p.tracks_all.borrow_mut().retain(|t| t.uri != uri);
@@ -352,11 +361,12 @@ pub fn set_collection(app: &App, route: &Route, c: &Collection) -> Vec<String> {
     });
     store.set_collection_loading(false);
 
+    let own = store.get_collection().owner_is_me;
     let rows: Vec<TrackData> = c
         .tracks
         .iter()
         .enumerate()
-        .map(|(i, t)| track_data(i, t, c.show_art, c.show_added_by))
+        .map(|(i, t)| TrackData { saved: crate::added::is(&t.uri, own), ..track_data(i, t, c.show_art, c.show_added_by) })
         .collect();
 
     // As many rows as there were, or as many as it takes to get back down to
@@ -467,6 +477,7 @@ pub fn track_data(i: usize, t: &TrackRow, art: bool, added_by: bool) -> TrackDat
         art: state::cached(&key),
         image_url: key.into(),
         unavailable: local && !t.local_file && plugin_song.is_none(),
+        saved: crate::added::is(&t.uri, false),
     }
 }
 
